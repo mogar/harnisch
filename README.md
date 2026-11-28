@@ -4,7 +4,12 @@
 
 * multi-line support in input
 * on maxTurns expiration, request to continue instead of stopping
-* change build target dir (bin ends up polluting grep results)
+* claude code provider
+* on successful edit, provide only a snippet around the change instead of the whole file
+
+## Future Features
+
+* plan vs steps view
 
 ## Build and run
 

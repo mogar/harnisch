@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/permissions"
 )
@@ -87,10 +88,15 @@ func (r *Registry) All() []Tool {
 	return tools
 }
 
-// Truncate clips the result to MaxResultBytes and indicates that it did so.
+// Truncate clips the result to at most MaxResultBytes, on a UTF-8 character boundary, and indicates that
+// it did so.
 func Truncate(result string) string {
-	if len(result) < MaxResultBytes {
+	if len(result) <= MaxResultBytes {
 		return result
 	}
-	return result[:MaxResultBytes] + fmt.Sprintf("\n\n[truncated %d bytes. Showing %d.]", len(result), MaxResultBytes)
+	cut := MaxResultBytes
+	for cut > 0 && !utf8.RuneStart(result[cut]) {
+		cut--
+	}
+	return result[:cut] + fmt.Sprintf("\n\n[truncated %d bytes. Showing %d.]", len(result), cut)
 }
