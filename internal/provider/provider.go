@@ -35,13 +35,29 @@ type Request struct {
 
 type EventKind int
 
+// A stream carries two views of the response. Deltas (EventTextDelta, EventThinkingDelta) are for
+// display as they arrive. Blocks (EventBlock) are the canonical record: the provider emits every
+// block of the finished message, in order, once the message is complete, and the loop stores exactly
+// those. Holding blocks until the end lets a provider discard content it learns is invalid partway
+// through (e.g. a declined attempt before a model fallback), so it is never stored or executed.
 const (
 	EventTextDelta EventKind = iota
 	EventThinkingDelta
-	EventToolCall // complete tool call
-	EventUsage    // token accounting
-	EventDone     // inference is complete
-	EventError    // an error occurred
+	EventBlock // a complete content block of the final message
+	EventUsage // token accounting
+	EventDone  // inference is complete; Stop says why
+	EventError // an error occurred
+)
+
+// StopReason says why the model stopped generating.
+type StopReason string
+
+const (
+	StopEndTurn   StopReason = "end_turn"   // finished normally
+	StopToolUse   StopReason = "tool_use"   // wants tool results
+	StopMaxTokens StopReason = "max_tokens" // cut off by the output limit; the last block may be incomplete
+	StopRefusal   StopReason = "refusal"    // declined; the provider emits no blocks
+	StopOther     StopReason = "other"      // anything else the provider reports
 )
 
 // Usage is broken out by category, since they are billed at different rates
@@ -53,11 +69,13 @@ type Usage struct {
 }
 
 type Event struct {
-	Kind    EventKind
-	Text    string
-	ToolUse *chat.ToolUse
-	Usage   *Usage
-	Err     error
+	Kind  EventKind
+	Text  string     // EventTextDelta, EventThinkingDelta; EventDone: optional detail (e.g. refusal reason)
+	Block chat.Block // EventBlock
+	Usage *Usage     // EventUsage
+	Stop  StopReason // EventDone
+	Model string     // EventDone: the model that actually served the response, if the provider knows it
+	Err   error      // EventError
 }
 
 // Provider is the abstraction interface.

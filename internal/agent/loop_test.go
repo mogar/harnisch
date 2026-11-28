@@ -14,6 +14,7 @@ import (
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/provider/ollama"
 	"github.com/mogar/harnisch/internal/tool"
 )
@@ -396,5 +397,89 @@ func TestCancellationSettlesToolUses(t *testing.T) {
 	}
 	if uses != results {
 		t.Errorf("%d tool uses but %d results: transcript is invalid", uses, results)
+	}
+}
+
+// scriptedProvider replays one scripted event sequence per Stream call.
+type scriptedProvider struct {
+	scripts [][]provider.Event
+	calls   int
+}
+
+func (p *scriptedProvider) Name() string                        { return "scripted" }
+func (p *scriptedProvider) Model() string                       { return "scripted-model" }
+func (p *scriptedProvider) Capabilities() provider.Capabilities { return provider.Capabilities{} }
+func (p *scriptedProvider) Stream(ctx context.Context, req provider.Request) (<-chan provider.Event, error) {
+	script := p.scripts[p.calls]
+	p.calls++
+	ch := make(chan provider.Event, len(script))
+	for _, ev := range script {
+		ch <- ev
+	}
+	close(ch)
+	return ch, nil
+}
+
+func scriptedAgent(t *testing.T, scripts ...[]provider.Event) *Agent {
+	t.Helper()
+	a := newTestAgent(t, fakeOllama(t), t.TempDir())
+	a.Provider = &scriptedProvider{scripts: scripts}
+	return a
+}
+
+func TestRefusalStoresNothing(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventTextDelta, Text: "Sure, "},
+		{Kind: provider.EventDone, Stop: provider.StopRefusal, Text: "category cyber"},
+	})
+	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "declined") || !strings.Contains(err.Error(), "cyber") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(a.Messages) != 1 {
+		t.Errorf("refused output was stored: %#v", a.Messages)
+	}
+}
+
+func TestMaxTokensDoesNotRunToolCall(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "create_file", Input: json.RawMessage(`{"path":"x.txt"}`)}},
+		{Kind: provider.EventDone, Stop: provider.StopMaxTokens},
+	})
+	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "token limit") {
+		t.Fatalf("err = %v", err)
+	}
+	res := toolResults(t, a, 2)
+	if len(res) != 1 || !res[0].IsError || !strings.Contains(res[0].Content, "not run") {
+		t.Errorf("tool results = %#v", res)
+	}
+}
+
+func TestFallbackModelIsRecorded(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventBlock, Block: chat.Text{Text: "hi"}},
+		{Kind: provider.EventDone, Stop: provider.StopEndTurn, Model: "other-model"},
+	})
+	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Messages[1].Model; got != "other-model" {
+		t.Errorf("model = %q", got)
+	}
+}
+
+// If the stream dies before the provider emits blocks, the text the user saw is kept.
+func TestInterruptedStreamKeepsShownText(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventTextDelta, Text: "partial "},
+		{Kind: provider.EventTextDelta, Text: "answer"},
+		{Kind: provider.EventError, Err: errors.New("connection reset")},
+	})
+	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err == nil {
+		t.Fatal("want error")
+	}
+	if len(a.Messages) != 2 || a.Messages[1].TextContent() != "partial answer" {
+		t.Errorf("messages = %#v", a.Messages)
 	}
 }

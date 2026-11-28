@@ -207,12 +207,42 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 
 		dec := json.NewDecoder(resp.Body)
 		var callSeq int
+		var text, thinking strings.Builder
+		var calls []chat.Block
+
+		// finish emits the complete message as blocks (thinking, text, then tool calls), then usage and done.
+		finish := func(usage *provider.Usage) {
+			var blocks []chat.Block
+			if thinking.Len() > 0 {
+				blocks = append(blocks, chat.Thinking{Text: thinking.String()})
+			}
+			if text.Len() > 0 {
+				blocks = append(blocks, chat.Text{Text: text.String()})
+			}
+			blocks = append(blocks, calls...)
+			for _, b := range blocks {
+				if !send(ctx, events, provider.Event{Kind: provider.EventBlock, Block: b}) {
+					return
+				}
+			}
+			if usage != nil && !send(ctx, events, provider.Event{Kind: provider.EventUsage, Usage: usage}) {
+				return
+			}
+			stop := provider.StopEndTurn
+			if len(calls) > 0 {
+				stop = provider.StopToolUse
+			}
+			send(ctx, events, provider.Event{Kind: provider.EventDone, Stop: stop})
+		}
 
 		for {
 			var chunk wireChunk
 			if err := dec.Decode(&chunk); err != nil {
-				if err == io.EOF || ctx.Err() != nil {
-					send(ctx, events, provider.Event{Kind: provider.EventDone})
+				if ctx.Err() != nil {
+					return
+				}
+				if err == io.EOF {
+					finish(nil)
 					return
 				}
 				send(ctx, events, provider.Event{Kind: provider.EventError, Err: fmt.Errorf("failed to decode response: %w", err)})
@@ -220,33 +250,31 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 			}
 
 			if t := chunk.Message.Thinking; t != "" {
+				thinking.WriteString(t)
 				if !send(ctx, events, provider.Event{Kind: provider.EventThinkingDelta, Text: t}) {
 					return
 				}
 			}
 			if t := chunk.Message.Content; t != "" {
+				text.WriteString(t)
 				if !send(ctx, events, provider.Event{Kind: provider.EventTextDelta, Text: t}) {
 					return
 				}
 			}
 			for _, call := range chunk.Message.ToolCalls {
 				callSeq++
-				toolUse := chat.ToolUse{
+				calls = append(calls, chat.ToolUse{
 					ID:    fmt.Sprintf("call_%d_%d", callSeq, time.Now().UnixNano()),
 					Name:  call.Function.Name,
 					Input: call.Function.Args,
-				}
-				if !send(ctx, events, provider.Event{Kind: provider.EventToolCall, ToolUse: &toolUse}) {
-					return
-				}
+				})
 			}
 
 			if chunk.Done {
-				send(ctx, events, provider.Event{Kind: provider.EventUsage, Usage: &provider.Usage{
+				finish(&provider.Usage{
 					InputTokens:  chunk.PromptEvalCount,
 					OutputTokens: chunk.EvalCount,
-				}})
-				send(ctx, events, provider.Event{Kind: provider.EventDone})
+				})
 				return
 			}
 		}

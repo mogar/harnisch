@@ -4,12 +4,12 @@
 
 * multi-line support in input
 * on maxTurns expiration, request to continue instead of stopping
-* claude code provider
 * on successful edit, provide only a snippet around the change instead of the whole file
 
 ## Future Features
 
 * plan vs steps view
+* token limits
 
 ## Build and run
 
@@ -42,6 +42,23 @@ curl http://localhost:11434/api/chat -d '{
   }}]
 }' | jq '.message'
 ```
+
+### anthropic
+
+Uses the official Go SDK (`internal/provider/anthropic`; nothing outside that package imports it).
+Credentials are resolved by the SDK: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`, then an
+`ant auth login` profile.
+
+```sh
+./bin/agent -provider anthropic -root ~/some/project              # claude-opus-5-5, effort high
+./bin/agent -provider anthropic -model claude-sonnet-5-5 -effort medium
+```
+
+- Adaptive thinking with summarized display; thinking blocks are stored with their signatures and
+  replayed verbatim, so session history must stay append-only.
+- Prompt caching: an explicit breakpoint after tools + system, plus automatic caching on the history.
+  Check `/usage` for `cache_read` > 0 after the second turn.
+- Server-side refusal fallbacks are on by default (`-no-fallbacks` to disable).
 
 ## Contributing
 

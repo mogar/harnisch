@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -44,13 +45,25 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) error 
 	}
 
 	for turn := 0; turn < maxTurns; turn++ {
-		assistant, err := a.stream(ctx, out)
+		assistant, stop, err := a.stream(ctx, out)
 		if len(assistant.Blocks) > 0 {
 			a.Messages = append(a.Messages, assistant)
 		}
 		if err != nil {
 			a.settleOrphans(assistant, "interrupted by user")
 			return err
+		}
+		switch stop.reason {
+		case provider.StopRefusal:
+			// The provider discards a refusal's partial output, so nothing was stored.
+			if stop.detail != "" {
+				return fmt.Errorf("the model declined to respond (%s)", stop.detail)
+			}
+			return errors.New("the model declined to respond")
+		case provider.StopMaxTokens:
+			// The final block may be cut off; a tool call's input could be incomplete, so don't run it.
+			a.settleOrphans(assistant, "the response hit the output token limit; this tool call may be incomplete and was not run")
+			return errors.New("response truncated: hit the output token limit")
 		}
 
 		calls := assistant.ToolUses()
@@ -86,12 +99,21 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) error 
 	return fmt.Errorf("max turns exceeded (%d)", maxTurns)
 }
 
-func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, error) {
+// streamStop records why the model stopped.
+type streamStop struct {
+	reason provider.StopReason
+	detail string
+}
+
+// stream runs one inference call. Deltas are printed as they arrive; the returned message holds the
+// blocks the provider emitted for the finished response.
+func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, streamStop, error) {
 	msg := chat.Message{
 		Role:     chat.RoleAssistant,
 		Provider: a.Provider.Name(),
 		Model:    a.Provider.Model(),
 	}
+	var stop streamStop
 
 	var specs []provider.ToolSpec
 	for _, t := range a.Tools.All() {
@@ -108,46 +130,45 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, error)
 		Tools:    specs,
 	})
 	if err != nil {
-		return msg, fmt.Errorf("failed to start stream: %w", err)
+		return msg, stop, fmt.Errorf("failed to start stream: %w", err)
 	}
 
-	var text, thinking strings.Builder
+	// Text the user has seen. If the stream dies before the provider emits the finished blocks, this is
+	// kept so the history matches what was displayed.
+	var shown strings.Builder
 
 	// range over channel receives until closed
 	for ev := range events {
 		switch ev.Kind {
 		case provider.EventTextDelta:
-			text.WriteString(ev.Text)
+			shown.WriteString(ev.Text)
 			fmt.Fprint(out, ev.Text) // stream to user on arrival
 		case provider.EventThinkingDelta:
-			thinking.WriteString(ev.Text)
-		case provider.EventToolCall:
-			msg.Blocks = append(msg.Blocks, *ev.ToolUse)
+			// not displayed yet
+		case provider.EventBlock:
+			msg.Blocks = append(msg.Blocks, ev.Block)
 		case provider.EventUsage:
 			a.Usage.InputTokens += ev.Usage.InputTokens
 			a.Usage.OutputTokens += ev.Usage.OutputTokens
 			a.Usage.CacheReadTokens += ev.Usage.CacheReadTokens
 			a.Usage.CacheWriteTokens += ev.Usage.CacheWriteTokens
+		case provider.EventDone:
+			stop = streamStop{reason: ev.Stop, detail: ev.Text}
+			if ev.Model != "" {
+				msg.Model = ev.Model // e.g. a fallback model served the response
+			}
 		case provider.EventError:
 			err = ev.Err
 		}
 	}
 
-	// Prepend accumulated text in block order
-	var lead []chat.Block
-	if thinking.Len() > 0 {
-		lead = append(lead, chat.Thinking{Text: thinking.String()})
-	}
-	if text.Len() > 0 {
-		lead = append(lead, chat.Text{Text: text.String()})
-	}
-
-	msg.Blocks = append(lead, msg.Blocks...)
-
 	if err == nil {
 		err = ctx.Err() // surface early cancellation
 	}
-	return msg, err
+	if err != nil && len(msg.Blocks) == 0 && shown.Len() > 0 {
+		msg.Blocks = append(msg.Blocks, chat.Text{Text: shown.String()})
+	}
+	return msg, stop, err
 }
 
 // execute prepares, authorizes, and runs one tool call. Failures are reported to the model in the

@@ -25,6 +25,7 @@ const (
 	KindThinking   BlockKind = "thinking"
 	KindToolUse    BlockKind = "tool_use"
 	KindToolResult BlockKind = "tool_result"
+	KindOpaque     BlockKind = "opaque"
 )
 
 // A Block is one unit of a conversation.
@@ -42,7 +43,8 @@ func (t Text) Kind() BlockKind {
 }
 
 // Thinking is a Block of text that represents the model's internal reasoning.
-// Raw holds the provider's exact serialization (necessary for Anthropic).
+// Raw holds the provider's exact serialization (necessary for Anthropic, whose thinking blocks carry a
+// signature that must round-trip unchanged). Text may be empty when the provider hides the reasoning.
 type Thinking struct {
 	Text string          `json:"text"`
 	Raw  json.RawMessage `json:"raw,omitempty"`
@@ -80,6 +82,18 @@ type ToolResult struct {
 
 func (t ToolResult) Kind() BlockKind {
 	return KindToolResult
+}
+
+// Opaque is a provider-specific block with no canonical meaning (e.g. Anthropic's fallback marker).
+// The provider that produced it replays Raw verbatim; other providers drop it.
+type Opaque struct {
+	Provider string          `json:"provider"`
+	Type     string          `json:"type"`
+	Raw      json.RawMessage `json:"raw"`
+}
+
+func (o Opaque) Kind() BlockKind {
+	return KindOpaque
 }
 
 // Message is a single message in a conversation, consisting of a role and a block.
@@ -187,6 +201,12 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 				return fmt.Errorf("failed to unmarshal tool result block: %w", err)
 			}
 			block = toolResult
+		case KindOpaque:
+			var opaque Opaque
+			if err := json.Unmarshal(wb.Data, &opaque); err != nil {
+				return fmt.Errorf("failed to unmarshal opaque block: %w", err)
+			}
+			block = opaque
 		default:
 			return fmt.Errorf("unknown block kind: %s", wb.Kind)
 		}
