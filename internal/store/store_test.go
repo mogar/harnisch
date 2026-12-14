@@ -1,0 +1,197 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mogar/harnisch/internal/chat"
+)
+
+func openTemp(t *testing.T) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "nested", "sessions.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, path
+}
+
+var ctx = context.Background()
+
+func conversation() []chat.Message {
+	return []chat.Message{
+		{Role: chat.RoleUser, Blocks: []chat.Block{chat.Text{Text: "  Fix the\n grep bug please  "}}},
+		{Role: chat.RoleAssistant, Provider: "anthropic", Model: "claude-opus-5-5", Blocks: []chat.Block{
+			chat.Thinking{Text: "look at fs.go", Raw: json.RawMessage(`{"type":"thinking","thinking":"look at fs.go","signature":"c2lnbmF0dXJl+/=="}`)},
+			chat.Text{Text: "Reading it."},
+			chat.ToolUse{ID: "toolu_1", Name: "read_file", Input: json.RawMessage(`{"path":"internal/tool/fs.go"}`)},
+		}},
+		{Role: chat.RoleUser, Blocks: []chat.Block{chat.ToolResult{ID: "toolu_1", Name: "read_file", Content: "1: package tool"}}},
+		{Role: chat.RoleAssistant, Provider: "anthropic", Model: "claude-opus-4-8", Blocks: []chat.Block{
+			chat.Opaque{Provider: "anthropic", Type: "fallback", Raw: json.RawMessage(`{"type":"fallback","to":{"model":"claude-opus-4-8"}}`)},
+			chat.Text{Text: "Done."},
+		}},
+	}
+}
+
+func TestRoundTripAcrossReopen(t *testing.T) {
+	s, path := openTemp(t)
+	id, err := s.Create(ctx, "/work/harnisch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := conversation()
+	// Two appends, as the agent does across loop steps.
+	if err := s.Append(ctx, id, 0, msgs[:1], nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ctx, id, 1, msgs[1:], []Usage{
+		{Provider: "anthropic", Model: "claude-opus-5-5", InputTokens: 10, OutputTokens: 5, CacheReadTokens: 100, CacheWriteTokens: 7},
+		{Provider: "anthropic", Model: "claude-opus-4-8", InputTokens: 3, OutputTokens: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	got, err := s2.Messages(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal(msgs)
+	gotJSON, _ := json.Marshal(got)
+	if string(gotJSON) != string(want) {
+		t.Errorf("messages changed in storage:\n got %s\nwant %s", gotJSON, want)
+	}
+	th := got[1].Blocks[0].(chat.Thinking)
+	var sig struct{ Signature string }
+	json.Unmarshal(th.Raw, &sig)
+	if sig.Signature != "c2lnbmF0dXJl+/==" {
+		t.Errorf("signature = %q", sig.Signature)
+	}
+
+	sess, err := s2.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Title != "Fix the grep bug please" || sess.Messages != 4 || sess.ProjectRoot != "/work/harnisch" {
+		t.Errorf("session = %+v", sess)
+	}
+	if sess.CreatedAt.IsZero() || sess.UpdatedAt.Before(sess.CreatedAt) {
+		t.Errorf("timestamps = %v, %v", sess.CreatedAt, sess.UpdatedAt)
+	}
+	u, err := s2.TotalUsage(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.InputTokens != 13 || u.OutputTokens != 7 || u.CacheReadTokens != 100 || u.CacheWriteTokens != 7 {
+		t.Errorf("usage = %+v", u)
+	}
+}
+
+func TestAppendConflict(t *testing.T) {
+	s, _ := openTemp(t)
+	id, _ := s.Create(ctx, "/w")
+	msgs := conversation()
+	if err := s.Append(ctx, id, 0, msgs[:2], nil); err != nil {
+		t.Fatal(err)
+	}
+	// A second writer that thinks the session is shorter (or longer) must not interleave.
+	for _, seq := range []int{0, 1, 3} {
+		if err := s.Append(ctx, id, seq, msgs[2:3], nil); !errors.Is(err, ErrConflict) {
+			t.Errorf("Append at %d: err = %v, want ErrConflict", seq, err)
+		}
+	}
+	if got, _ := s.Messages(ctx, id); len(got) != 2 {
+		t.Errorf("a conflicting append stored messages: %d", len(got))
+	}
+	if err := s.Append(ctx, id, 0, msgs[:1], nil); !errors.Is(err, ErrConflict) {
+		t.Errorf("re-append: %v", err)
+	}
+	if err := s.Append(ctx, "nope", 0, msgs[:1], nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown session: %v", err)
+	}
+}
+
+func TestMessagesAreAppendOnly(t *testing.T) {
+	s, _ := openTemp(t)
+	id, _ := s.Create(ctx, "/w")
+	if err := s.Append(ctx, id, 0, conversation()[:1], nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`UPDATE messages SET body = '{}' WHERE session_id = ?`,
+		`DELETE FROM messages WHERE session_id = ?`,
+	} {
+		if _, err := s.db.Exec(q, id); err == nil || !strings.Contains(err.Error(), "append-only") {
+			t.Errorf("%s: err = %v", q, err)
+		}
+	}
+}
+
+func TestListByProject(t *testing.T) {
+	s, _ := openTemp(t)
+	a, _ := s.Create(ctx, "/proj/a")
+	b, _ := s.Create(ctx, "/proj/a")
+	_, _ = s.Create(ctx, "/proj/other")
+	// Touch a after b so it sorts first.
+	s.Append(ctx, b, 0, conversation()[:1], nil)
+	s.Append(ctx, a, 0, conversation()[:1], nil)
+
+	got, err := s.List(ctx, "/proj/a", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != a || got[1].ID != b {
+		t.Errorf("List = %+v", got)
+	}
+	if _, err := s.Get(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get missing: %v", err)
+	}
+	if _, err := s.Messages(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Messages missing: %v", err)
+	}
+}
+
+func TestFileSettings(t *testing.T) {
+	s, path := openTemp(t)
+	var mode string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Errorf("journal_mode = %q, %v", mode, err)
+	}
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
+		t.Errorf("foreign_keys = %d, %v", fk, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("db file mode = %v, want 0600", perm)
+	}
+	// Orphan rows are rejected.
+	if _, err := s.db.Exec(`INSERT INTO usage (session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES ('ghost', '', '', 0, 0, 0, 0)`); err == nil {
+		t.Error("foreign key not enforced")
+	}
+}
+
+func TestRejectsNewerSchema(t *testing.T) {
+	s, path := openTemp(t)
+	s.db.Exec(`PRAGMA user_version = 99`)
+	s.Close()
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer") {
+		t.Errorf("Open newer schema: %v", err)
+	}
+}

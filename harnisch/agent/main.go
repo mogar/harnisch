@@ -18,11 +18,13 @@ import (
 	"syscall"
 
 	"github.com/mogar/harnisch/internal/agent"
+	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/lineedit"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/provider/anthropic"
 	"github.com/mogar/harnisch/internal/provider/ollama"
+	"github.com/mogar/harnisch/internal/store"
 	"github.com/mogar/harnisch/internal/tool"
 )
 
@@ -49,6 +51,10 @@ func run() error {
 		effort       = flag.String("effort", "high", "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
 		noFallbacks  = flag.Bool("no-fallbacks", false, "anthropic: disable server-side refusal fallbacks")
 		rootDir      = flag.String("root", ".", "workspace root; tools cannot escape it")
+		dbPath       = flag.String("db", "", `session database (default $XDG_DATA_HOME/harnisch/sessions.db); "off" disables saving`)
+		continueLast = flag.Bool("continue", false, "resume the most recent session for this workspace")
+		resumeID     = flag.String("resume", "", "resume the session with this ID")
+		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
 	)
 	flag.Parse()
 
@@ -71,6 +77,56 @@ func run() error {
 	root, err := tool.NewRoot(*rootDir)
 	if err != nil {
 		return fmt.Errorf("workspace root: %w", err)
+	}
+
+	// Session store
+	var st *store.Store
+	if *dbPath != "off" {
+		path := *dbPath
+		if path == "" {
+			if path, err = store.DefaultPath(); err != nil {
+				return err
+			}
+		}
+		if st, err = store.Open(path); err != nil {
+			return fmt.Errorf("session store: %w", err)
+		}
+		defer st.Close()
+	} else if *continueLast || *resumeID != "" || *listSessions {
+		return errors.New("-continue, -resume and -sessions need the session store (-db is off)")
+	}
+
+	ctx := context.Background()
+	if *listSessions {
+		return printSessions(ctx, st, root.Dir())
+	}
+
+	recorder := &sessionRecorder{store: st, root: root.Dir()}
+	var resumed []chat.Message
+	if *continueLast || *resumeID != "" {
+		id := *resumeID
+		if id == "" {
+			recent, err := st.List(ctx, root.Dir(), 1)
+			if err != nil {
+				return err
+			}
+			if len(recent) == 0 {
+				return fmt.Errorf("no saved sessions for %s", root.Dir())
+			}
+			id = recent[0].ID
+		}
+		sess, err := st.Get(ctx, id)
+		if err != nil {
+			return fmt.Errorf("session %s: %w", id, err)
+		}
+		// Stored tool calls and results refer to paths in that session's workspace.
+		if sess.ProjectRoot != root.Dir() {
+			return fmt.Errorf("session %s belongs to workspace %s; run with -root %s", id, sess.ProjectRoot, sess.ProjectRoot)
+		}
+		if resumed, err = st.Messages(ctx, id); err != nil {
+			return err
+		}
+		recorder.id = id
 	}
 
 	registry := tool.NewRegistry()
@@ -101,11 +157,23 @@ func run() error {
 		Permissions: permissions.NewEngine(root, prompter),
 		System:      defaultSystemPrompt,
 	}
+	if st != nil {
+		a.Recorder = recorder
+	}
+	if resumed != nil {
+		a.Resume(resumed)
+	}
 
 	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
 	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits.")
 	if prompter == nil {
 		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
+	}
+	switch {
+	case st == nil:
+		fmt.Println("session saving is off.")
+	case resumed != nil:
+		fmt.Printf("resumed session %s (%d messages). Files must be re-read before they can be edited.\n", recorder.id, len(resumed))
 	}
 
 	// Signal handling: SIGINT cancels the turn
@@ -133,6 +201,14 @@ func run() error {
 		if line == "/quit" || line == "/exit" {
 			// TODO: dictionary of commands instead of hard coding
 			break
+		}
+		if line == "/session" {
+			if recorder.id == "" {
+				fmt.Println("no session saved yet")
+			} else {
+				fmt.Printf("session %s (resume with -resume %s)\n", recorder.id, recorder.id)
+			}
+			continue
 		}
 		if line == "/usage" {
 			fmt.Printf("in=%d out=%d cache_read=%d cache_write=%d\n",
@@ -173,6 +249,48 @@ func run() error {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "turn failed: ", err)
 		}
+	}
+	return nil
+}
+
+// sessionRecorder connects the agent to the store. The session row is created on the first save, so
+// starting and quitting without a turn leaves nothing behind.
+type sessionRecorder struct {
+	store *store.Store
+	root  string
+	id    string
+}
+
+func (r *sessionRecorder) Record(ctx context.Context, firstSeq int, msgs []chat.Message, usage []agent.UsageRecord) error {
+	if r.id == "" {
+		id, err := r.store.Create(ctx, r.root)
+		if err != nil {
+			return err
+		}
+		r.id = id
+	}
+	rows := make([]store.Usage, len(usage))
+	for i, u := range usage {
+		rows[i] = store.Usage{
+			Provider: u.Provider, Model: u.Model,
+			InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+			CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+		}
+	}
+	return r.store.Append(ctx, r.id, firstSeq, msgs, rows)
+}
+
+func printSessions(ctx context.Context, st *store.Store, root string) error {
+	sessions, err := st.List(ctx, root, 20)
+	if err != nil {
+		return err
+	}
+	if len(sessions) == 0 {
+		fmt.Printf("no saved sessions for %s\n", root)
+		return nil
+	}
+	for _, s := range sessions {
+		fmt.Printf("%s  %s  %3d msgs  %s\n", s.ID, s.UpdatedAt.Local().Format("2006-01-02 15:04"), s.Messages, s.Title)
 	}
 	return nil
 }

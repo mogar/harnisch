@@ -8,6 +8,8 @@
 
 ## Future Features
 
+* dealing with long context (running out of prompt space)
+* read only git tools (status, diff, log)
 * plan vs steps view
 * token limits
 
@@ -19,10 +21,29 @@ go vet ./...         # static checks; run this constantly
 go test ./...        # replay tests, no Ollama server needed
 go build -o bin/agent ./harnisch/agent
 
-./bin/agent -model qwen3.5:35b -root ~/some/project
+./bin/agent -model qwen3.8:27b -root ~/some/project
 ```
 
 `go run ./harnisch/agent` compiles and runs in one step for quick iteration.
+
+The session store uses `mattn/go-sqlite3`, which compiles SQLite's C source via cgo, so a C compiler
+(`gcc`) is required.
+
+## Sessions
+
+Every conversation is saved to `~/.local/share/harnisch/sessions.db` (or `$XDG_DATA_HOME/harnisch/`),
+a private (0600) SQLite file. Keep it on a local disk, not a network share.
+
+```sh
+./bin/agent -sessions -root ~/some/project          # list saved sessions for a workspace
+./bin/agent -continue -root ~/some/project          # resume the most recent one
+./bin/agent -resume 4727255765cb7b5e -root ~/some/project
+./bin/agent -db off                                 # don't save
+```
+
+`/session` prints the current session ID. Messages are append-only (enforced by the schema), and
+each loop step is saved in a single transaction. After resuming, files must be re-read before
+they can be edited.
 
 ## Models Providers Supported
 

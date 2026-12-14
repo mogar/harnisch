@@ -4,6 +4,7 @@ go 1.25.1
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.15.0
+	github.com/mattn/go-sqlite3 v1.14.53
 	golang.org/x/term v0.45.0
 )
 

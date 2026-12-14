@@ -483,3 +483,104 @@ func TestInterruptedStreamKeepsShownText(t *testing.T) {
 		t.Errorf("messages = %#v", a.Messages)
 	}
 }
+
+// memRecorder records what the agent saves, optionally failing.
+type memRecorder struct {
+	msgs  []chat.Message
+	usage []UsageRecord
+	calls int
+	fail  error
+}
+
+func (r *memRecorder) Record(ctx context.Context, firstSeq int, msgs []chat.Message, usage []UsageRecord) error {
+	r.calls++
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if r.fail != nil {
+		return r.fail
+	}
+	if firstSeq != len(r.msgs) {
+		return errors.New("non-contiguous append")
+	}
+	r.msgs = append(r.msgs, msgs...)
+	r.usage = append(r.usage, usage...)
+	return nil
+}
+
+func TestRecorderSavesEachStep(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hi\n"), 0644)
+	srv := fakeOllama(t,
+		toolChunk("read_file", map[string]any{"path": "hello.txt"})+chunk("", true),
+		chunk("it says hi", true),
+	)
+	a := newTestAgent(t, srv, root)
+	rec := &memRecorder{}
+	a.Recorder = rec
+	if err := a.Turn(context.Background(), "read it", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	// user, assistant(tool call), user(result), assistant(answer)
+	if len(rec.msgs) != 4 || rec.calls != 2 {
+		t.Fatalf("recorded %d messages in %d calls", len(rec.msgs), rec.calls)
+	}
+	if len(rec.usage) != 2 || rec.usage[0].Provider != "ollama" {
+		t.Errorf("usage = %+v", rec.usage)
+	}
+	// Nothing new: no extra save.
+	if err := a.flush(context.Background()); err != nil || rec.calls != 2 {
+		t.Errorf("idle flush: calls=%d err=%v", rec.calls, err)
+	}
+}
+
+func TestRecorderSavesInterruptedTurn(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventTextDelta, Text: "partial"},
+		{Kind: provider.EventError, Err: errors.New("connection reset")},
+	})
+	rec := &memRecorder{}
+	a.Recorder = rec
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // even with ctx cancelled, the turn so far is saved
+	a.Turn(ctx, "hi", &bytes.Buffer{})
+	if len(rec.msgs) != 2 {
+		t.Errorf("recorded %d messages, want 2", len(rec.msgs))
+	}
+}
+
+func TestRecorderFailureIsReportedAndRetried(t *testing.T) {
+	a := scriptedAgent(t,
+		[]provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "one"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}},
+		[]provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "two"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}},
+	)
+	rec := &memRecorder{fail: errors.New("disk full")}
+	a.Recorder = rec
+	if err := a.Turn(context.Background(), "a", &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("err = %v", err)
+	}
+	rec.fail = nil
+	if err := a.Turn(context.Background(), "b", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.msgs) != 4 {
+		t.Errorf("unsaved messages were not retried: recorded %d, want 4", len(rec.msgs))
+	}
+}
+
+func TestResumeDoesNotReRecord(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "back"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}})
+	prior := []chat.Message{
+		{Role: chat.RoleUser, Blocks: []chat.Block{chat.Text{Text: "earlier"}}},
+		{Role: chat.RoleAssistant, Blocks: []chat.Block{chat.Text{Text: "reply"}}},
+	}
+	rec := &memRecorder{msgs: append([]chat.Message(nil), prior...)}
+	a.Recorder = rec
+	a.Resume(prior)
+	if err := a.Turn(context.Background(), "again", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.msgs) != 4 {
+		t.Errorf("recorded %d messages, want 4", len(rec.msgs))
+	}
+}

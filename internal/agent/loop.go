@@ -21,19 +21,64 @@ type Authorizer interface {
 	Authorize(ctx context.Context, tool string, accesses []permissions.Access) (permissions.Verdict, error)
 }
 
+// UsageRecord is the token accounting for one inference call.
+type UsageRecord struct {
+	Provider string
+	Model    string // the model that served the call, which may differ from the one requested
+	provider.Usage
+}
+
+// Recorder persists the conversation as it grows. Record stores msgs as messages firstSeq onwards,
+// together with usage, atomically; on error nothing is stored and the same range is retried later.
+type Recorder interface {
+	Record(ctx context.Context, firstSeq int, msgs []chat.Message, usage []UsageRecord) error
+}
+
 type Agent struct {
 	Provider    provider.Provider
 	Tools       *tool.Registry
 	Permissions Authorizer // nil denies every tool call
 	System      string
 	MaxTurns    int
+	Recorder    Recorder // nil keeps the session in memory only
 
 	Messages []chat.Message
 	Usage    provider.Usage // accumulated across the session
+
+	saved        int           // Messages[:saved] have been recorded
+	pendingUsage []UsageRecord // usage not yet recorded
 }
 
-// Turn sends one user message and runs the loop to completion
-func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) error {
+// Resume continues a stored session. Its messages are already recorded.
+func (a *Agent) Resume(msgs []chat.Message) {
+	a.Messages = msgs
+	a.saved = len(msgs)
+}
+
+// flush records everything since the last successful flush. It runs even when ctx was cancelled,
+// since an interrupted turn is still part of the history.
+func (a *Agent) flush(ctx context.Context) error {
+	if a.Recorder == nil || (a.saved == len(a.Messages) && len(a.pendingUsage) == 0) {
+		return nil
+	}
+	if err := a.Recorder.Record(context.WithoutCancel(ctx), a.saved, a.Messages[a.saved:], a.pendingUsage); err != nil {
+		return err
+	}
+	a.saved = len(a.Messages)
+	a.pendingUsage = nil
+	return nil
+}
+
+// Turn sends one user message and runs the loop to completion. Each loop step (the model's response
+// plus its tool results) is recorded as one unit, so a crash never stores a tool call without its
+// result.
+func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err error) {
+	defer func() {
+		if ferr := a.flush(ctx); ferr != nil {
+			err = errors.Join(err, fmt.Errorf("saving session: %w", ferr))
+		}
+	}()
+
 	a.Messages = append(a.Messages, chat.Message{
 		Role:   chat.RoleUser,
 		Blocks: []chat.Block{chat.Text{Text: userText}},
@@ -88,6 +133,10 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) error 
 			Role:   chat.RoleUser,
 			Blocks: results,
 		})
+		// If the session can't be saved, stop rather than keep running tools off the record.
+		if err := a.flush(ctx); err != nil {
+			return fmt.Errorf("saving session: %w", err)
+		}
 
 		if stopErr != nil {
 			return stopErr // the user interrupted a permission prompt
@@ -136,6 +185,7 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 	// Text the user has seen. If the stream dies before the provider emits the finished blocks, this is
 	// kept so the history matches what was displayed.
 	var shown strings.Builder
+	var usage *provider.Usage
 
 	// range over channel receives until closed
 	for ev := range events {
@@ -148,6 +198,7 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 		case provider.EventBlock:
 			msg.Blocks = append(msg.Blocks, ev.Block)
 		case provider.EventUsage:
+			usage = ev.Usage
 			a.Usage.InputTokens += ev.Usage.InputTokens
 			a.Usage.OutputTokens += ev.Usage.OutputTokens
 			a.Usage.CacheReadTokens += ev.Usage.CacheReadTokens
@@ -160,6 +211,10 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 		case provider.EventError:
 			err = ev.Err
 		}
+	}
+
+	if usage != nil {
+		a.pendingUsage = append(a.pendingUsage, UsageRecord{Provider: msg.Provider, Model: msg.Model, Usage: *usage})
 	}
 
 	if err == nil {
