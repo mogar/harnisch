@@ -348,3 +348,168 @@ func TestNilPrompter(t *testing.T) {
 		}
 	}
 }
+
+// memGrantStore is an in-memory GrantStore, optionally failing saves.
+type memGrantStore struct {
+	grants  []Grant
+	saveErr error
+}
+
+func (m *memGrantStore) Grants(ctx context.Context) ([]Grant, error) { return m.grants, nil }
+
+func (m *memGrantStore) SaveGrant(ctx context.Context, g Grant) error {
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	m.grants = append(m.grants, g)
+	return nil
+}
+
+func (m *memGrantStore) RevokeGrants(ctx context.Context, tool string) (int, error) {
+	kept := m.grants[:0]
+	for _, g := range m.grants {
+		if tool != "" && g.Tool != tool {
+			kept = append(kept, g)
+		}
+	}
+	n := len(m.grants) - len(kept)
+	m.grants = kept
+	return n, nil
+}
+
+func TestVerdictBasis(t *testing.T) {
+	ctx := context.Background()
+	gs := &memGrantStore{grants: []Grant{{Tool: "saved", Op: OpWrite}}}
+	p := &scriptedPrompter{t: t}
+	e := NewEngine(dirWorkspace(ws), p)
+	if err := e.UseGrantStore(ctx, gs); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		tool     string
+		accesses []Access
+		answer   *Answer
+		want     Basis
+	}{
+		{"read", []Access{read(insideFile)}, nil, BasisPolicy},
+		{"saved", []Access{read(insideFile), write(insideFile)}, nil, BasisSavedGrant},
+		{"edit", []Access{write(insideFile)}, &allowOnce, BasisUserOnce},
+		{"edit", []Access{write(insideFile)}, &allowSession, BasisUserSession},
+		{"edit", []Access{write(insideFile)}, nil, BasisSessionGrant},
+		{"edit", []Access{write(outsideFile)}, &Answer{Choice: Deny, Reason: "no"}, BasisUserDeny},
+		{"edit", []Access{write(outsideFile)}, &Answer{Choice: AllowRemember}, BasisUserOnce}, // not offered
+	}
+	for i, s := range steps {
+		if s.answer != nil {
+			p.answers = []Answer{*s.answer}
+		}
+		v, err := e.Authorize(ctx, s.tool, s.accesses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Basis != s.want {
+			t.Errorf("step %d: basis = %q, want %q", i, v.Basis, s.want)
+		}
+		if s.want == BasisUserDeny && v.Reason != "no" {
+			t.Errorf("step %d: reason = %q", i, v.Reason)
+		}
+	}
+	if len(gs.grants) != 1 {
+		t.Errorf("an unoffered remember answer was saved: %v", gs.grants)
+	}
+
+	if v, _ := NewEngine(dirWorkspace(ws), nil).Authorize(ctx, "edit", []Access{write(insideFile)}); v.Basis != BasisNoPrompter {
+		t.Errorf("nil prompter basis = %q", v.Basis)
+	}
+	v, _ := NewEngine(dirWorkspace(ws), &scriptedPrompter{t: t, err: context.Canceled}).Authorize(ctx, "edit", []Access{write(insideFile)})
+	if v.Basis != BasisPromptFailed {
+		t.Errorf("failed prompt basis = %q", v.Basis)
+	}
+}
+
+func TestRememberedGrants(t *testing.T) {
+	ctx := context.Background()
+	gs := &memGrantStore{}
+
+	// Without a store, remember isn't offered.
+	p := &scriptedPrompter{t: t, answers: []Answer{allowOnce}}
+	NewEngine(dirWorkspace(ws), p).Authorize(ctx, "edit", []Access{write(insideFile)})
+	if !reflect.DeepEqual(p.prompts[0].Options, onceSessDeny) {
+		t.Errorf("options without store = %v", p.prompts[0].Options)
+	}
+
+	// With one, it's offered for writes inside the workspace only.
+	p = &scriptedPrompter{t: t, answers: []Answer{{Choice: AllowRemember}, allowOnce}}
+	e := NewEngine(dirWorkspace(ws), p)
+	if err := e.UseGrantStore(ctx, gs); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := e.Authorize(ctx, "edit", []Access{write(insideFile)}); !v.Allowed || v.Warning != "" {
+		t.Fatalf("remember: %+v", v)
+	}
+	if want := []Choice{AllowOnce, AllowSession, AllowRemember, Deny}; !reflect.DeepEqual(p.prompts[0].Options, want) {
+		t.Errorf("options = %v, want %v", p.prompts[0].Options, want)
+	}
+	e.Authorize(ctx, "edit", []Access{write(outsideFile)})
+	if want := onceOrDeny; !reflect.DeepEqual(p.prompts[1].Options, want) {
+		t.Errorf("outside options = %v, want %v", p.prompts[1].Options, want)
+	}
+	if want := []Grant{{Tool: "edit", Op: OpWrite}}; !reflect.DeepEqual(gs.grants, want) {
+		t.Fatalf("saved = %v, want %v", gs.grants, want)
+	}
+
+	// A new session in the same workspace starts with the grant.
+	e2 := NewEngine(dirWorkspace(ws), &scriptedPrompter{t: t})
+	if err := e2.UseGrantStore(ctx, gs); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := e2.Authorize(ctx, "edit", []Access{write(ws + "/other.go")}); !v.Allowed || v.Basis != BasisSavedGrant {
+		t.Errorf("saved grant not applied: %+v", v)
+	}
+	if got := e2.Grants(); !reflect.DeepEqual(got, []GrantInfo{{Grant: Grant{"edit", OpWrite}, Saved: true}}) {
+		t.Errorf("Grants = %v", got)
+	}
+
+	// Revoking removes it from the engine and the store.
+	if n, err := e2.Revoke(ctx, "edit"); err != nil || n != 1 {
+		t.Errorf("Revoke = %d, %v", n, err)
+	}
+	if len(gs.grants) != 0 || len(e2.Grants()) != 0 {
+		t.Errorf("after revoke: store %v, engine %v", gs.grants, e2.Grants())
+	}
+}
+
+func TestRememberSaveFailureFallsBackToSession(t *testing.T) {
+	ctx := context.Background()
+	gs := &memGrantStore{saveErr: errors.New("disk full")}
+	p := &scriptedPrompter{t: t, answers: []Answer{{Choice: AllowRemember}}}
+	e := NewEngine(dirWorkspace(ws), p)
+	e.UseGrantStore(ctx, gs)
+
+	v, err := e.Authorize(ctx, "edit", []Access{write(insideFile)})
+	if err != nil || !v.Allowed || !strings.Contains(v.Warning, "disk full") {
+		t.Fatalf("verdict = %+v, %v", v, err)
+	}
+	// It still works as a session grant.
+	if v, _ := e.Authorize(ctx, "edit", []Access{write(insideFile)}); v.Basis != BasisSessionGrant {
+		t.Errorf("basis = %q, want session grant", v.Basis)
+	}
+	if g := e.Grants(); len(g) != 1 || g[0].Saved {
+		t.Errorf("Grants = %v", g)
+	}
+}
+
+func TestRevokeAll(t *testing.T) {
+	ctx := context.Background()
+	gs := &memGrantStore{grants: []Grant{{"a", OpWrite}, {"b", OpWrite}}}
+	p := &scriptedPrompter{t: t, answers: []Answer{allowSession}}
+	e := NewEngine(dirWorkspace(ws), p)
+	e.UseGrantStore(ctx, gs)
+	e.Authorize(ctx, "c", []Access{write(insideFile)})
+	if n, err := e.Revoke(ctx, ""); err != nil || n != 3 {
+		t.Errorf("Revoke all = %d, %v", n, err)
+	}
+	if len(gs.grants) != 0 || len(e.Grants()) != 0 {
+		t.Errorf("grants remain: store %v, engine %v", gs.grants, e.Grants())
+	}
+}

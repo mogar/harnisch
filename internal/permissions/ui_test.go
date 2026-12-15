@@ -41,7 +41,7 @@ func ask(t *testing.T, pr Prompt, lines ...line) (Answer, error, string, *script
 	return a, err, out.String(), r
 }
 
-var writePrompt = Prompt{Tool: "create_file", Accesses: []Access{write(insideFile)}, Options: onceSessDeny}
+var writePrompt = Prompt{Tool: "create_file", Accesses: []Access{write(insideFile)}, Options: []Choice{AllowOnce, AllowSession, AllowRemember, Deny}}
 
 func TestTerminalPrompterAnswers(t *testing.T) {
 	tests := []struct {
@@ -51,6 +51,8 @@ func TestTerminalPrompterAnswers(t *testing.T) {
 		{"y", Answer{Choice: AllowOnce}},
 		{"  YES  ", Answer{Choice: AllowOnce}},
 		{"a", Answer{Choice: AllowSession}},
+		{"r", Answer{Choice: AllowRemember}},
+		{"remember", Answer{Choice: AllowRemember}},
 		{"n", Answer{Choice: Deny}},
 		{"n   put it in docs/ instead ", Answer{Choice: Deny, Reason: "put it in docs/ instead"}},
 	}
@@ -102,7 +104,7 @@ func TestTerminalPrompterRendering(t *testing.T) {
 	}
 
 	_, _, out, _ = ask(t, writePrompt, line{text: "n"})
-	if !strings.Contains(out, "y = allow once, a = allow for session, n = deny") {
+	if !strings.Contains(out, "y = allow once, a = allow for session, r = remember for this workspace, n = deny") {
 		t.Errorf("session option missing:\n%s", out)
 	}
 }

@@ -16,20 +16,31 @@ The permission engine decides whether a tool call may run, protecting the worksp
 Every tool call describes its accesses as a list of `Access{Op, Path}` pairs. The engine evaluates each access against these rules:
 
 1. **Read inside workspace** → auto-allowed
-2. **Write inside workspace** → allowed with session grant (once or session-wide approval required)
+2. **Write inside workspace** → allowed with a session or saved grant; otherwise ask (once, session, or remember)
 3. **Anything else** → approval required (paths outside workspace, missing/relative paths, exec, network, unknown ops)
 4. **No accesses specified** → approval required (engine can't evaluate the tool)
 
 A call only succeeds if **all** its accesses are allowed.
 
-## Session Grants
+## Grants
 
 When a user approves a tool's write operation inside the workspace, the engine can remember this:
 
 - `AllowOnce` → approval valid for this call only
-- `AllowSession` → store a grant in the session map; future calls from the same tool writing to the workspace are auto-approved
+- `AllowSession` → future writes inside the workspace by the same tool are allowed for the session
+- `AllowRemember` → as session, and also saved through a `GrantStore` so later sessions in the same
+  workspace start with it. Only offered when a `GrantStore` is set (`UseGrantStore`). If saving
+  fails, the grant still applies for the session and the verdict carries a `Warning`.
 
-Grants are stored as `(tool, operation)` pairs in a thread-safe map.
+Grants are `(tool, op)` pairs and only ever cover writes inside the workspace; anything else is
+approved one call at a time. `Grants()` lists them and `Revoke(tool)` removes them (`""` for all).
+
+## Verdicts and auditing
+
+Every `Verdict` carries a `Basis` saying how it was reached (`policy`, `session_grant`,
+`saved_grant`, `user_once`, `user_session`, `user_remember`, `user_deny`, `no_prompter`,
+`prompt_failed`), plus the user's denial `Reason`. The agent writes these to the audit log; the
+engine itself does no I/O apart from the `GrantStore`.
 
 ## User Prompts
 
@@ -42,7 +53,8 @@ The engine presents a structured prompt showing:
 ### Interaction
 
 - **y / yes** → allow once
-- **a / always / session** → allow for session (if supported)
+- **a / always / session** → allow for session (if offered)
+- **r / remember** → allow and remember for this workspace (if offered)
 - **n / no** → deny (with optional reason for the model)
 
 Non-terminal mode (no interactive stdin) denies all approvals automatically.
@@ -52,4 +64,5 @@ Non-terminal mode (no interactive stdin) denies all approvals automatically.
 - `Engine` → main authorization logic with session state
 - `Prompter` → interface for asking users (e.g., `TerminalPrompter`)
 - `Workspace` → interface for checking if a path is inside the workspace
-- `Verdict` → outcome with `Allowed` flag and explanatory message
+- `Verdict` → outcome with `Allowed`, an explanatory message, and its `Basis`
+- `GrantStore` → optional persistence for remembered grants

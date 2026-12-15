@@ -5,6 +5,7 @@
 * multi-line support in input
 * on maxTurns expiration, request to continue instead of stopping
 * on successful edit, provide only a snippet around the change instead of the whole file
+* a tool to analyze or review the session database (sessions, usage, audit log, grants)
 
 ## Future Features
 
@@ -44,6 +45,26 @@ a private (0600) SQLite file. Keep it on a local disk, not a network share.
 `/session` prints the current session ID. Messages are append-only (enforced by the schema), and
 each loop step is saved in a single transaction. After resuming, files must be re-read before
 they can be edited.
+
+## Permissions
+
+Reads inside the workspace are allowed automatically. Writes inside the workspace ask first:
+`y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
+future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
+(outside the workspace, exec, network) can only be allowed once.
+
+`/grants` lists the grants in effect; `/revoke <tool>` or `/revoke all` removes them.
+
+Every permission decision is written to an append-only audit log in the session database *before*
+the tool runs; if the write fails, the tool doesn't run. Each entry records the timestamp, the
+session ID and workspace root it belongs to, the tool and the accesses in question, and the
+verdict with its basis and any reason. When no session is open (e.g. `-db off`) the session ID is
+left blank. Revoking grants (`/revoke <tool>` or `/revoke all`) is logged too, as a `revoke`
+entry for the affected tool (or `all tools`).
+
+```sh
+./bin/agent -audit 50 -root ~/some/project          # last 50 decisions for a workspace
+```
 
 ## Models Providers Supported
 

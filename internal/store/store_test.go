@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -193,5 +194,112 @@ func TestRejectsNewerSchema(t *testing.T) {
 	s.Close()
 	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer") {
 		t.Errorf("Open newer schema: %v", err)
+	}
+}
+
+func TestAuditLog(t *testing.T) {
+	s, _ := openTemp(t)
+	id, _ := s.Create(ctx, "/w")
+	entries := []AuditEntry{
+		{SessionID: id, ProjectRoot: "/w", Event: AuditDecision, Tool: "read_file", ToolUseID: "toolu_1",
+			Input: json.RawMessage(`{"path":"a.go"}`), Accesses: json.RawMessage(`[{"op":"read","path":"/w/a.go"}]`),
+			Allowed: true, Basis: "policy"},
+		{SessionID: id, ProjectRoot: "/w", Event: AuditDecision, Tool: "create_file", ToolUseID: "toolu_2",
+			Input: json.RawMessage(`{"path":"b.go"}`), Basis: "user_deny", Reason: "not now"},
+		{ProjectRoot: "/other", Event: AuditDecision, Tool: "x", Basis: "policy", Allowed: true},
+	}
+	for _, e := range entries {
+		if err := s.AddAudit(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Audit(ctx, "/w", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2", len(got))
+	}
+	if g := got[0]; g.Tool != "read_file" || !g.Allowed || g.SessionID != id || string(g.Accesses) != string(entries[0].Accesses) || g.CreatedAt.IsZero() {
+		t.Errorf("first entry = %+v", g)
+	}
+	if g := got[1]; g.Allowed || g.Reason != "not now" || string(g.Accesses) != "[]" || string(g.Input) != `{"path":"b.go"}` {
+		t.Errorf("second entry = %+v", g)
+	}
+	if last, _ := s.Audit(ctx, "/w", 1); len(last) != 1 || last[0].ToolUseID != "toolu_2" {
+		t.Errorf("limit keeps the newest: %+v", last)
+	}
+	for _, q := range []string{`UPDATE audit SET allowed = 1`, `DELETE FROM audit`} {
+		if _, err := s.db.Exec(q); err == nil || !strings.Contains(err.Error(), "append-only") {
+			t.Errorf("%s: err = %v", q, err)
+		}
+	}
+	if err := s.AddAudit(ctx, AuditEntry{SessionID: "ghost", ProjectRoot: "/w", Event: AuditDecision, Basis: "policy"}); err == nil {
+		t.Error("audit entry for a missing session was accepted")
+	}
+}
+
+func TestGrants(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, g := range [][2]string{{"edit", "write"}, {"create", "write"}, {"edit", "write"}} {
+		if err := s.SaveGrant(ctx, "/w", g[0], g[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SaveGrant(ctx, "/other", "edit", "write")
+	got, err := s.Grants(ctx, "/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Tool != "create" || got[1].Tool != "edit" || got[0].CreatedAt.IsZero() {
+		t.Errorf("Grants = %+v", got)
+	}
+
+	if n, err := s.RevokeGrants(ctx, "/w", "", "edit"); err != nil || n != 1 {
+		t.Errorf("revoke edit = %d, %v", n, err)
+	}
+	if n, err := s.RevokeGrants(ctx, "/w", "", ""); err != nil || n != 1 {
+		t.Errorf("revoke all = %d, %v", n, err)
+	}
+	if got, _ := s.Grants(ctx, "/w"); len(got) != 0 {
+		t.Errorf("grants left: %+v", got)
+	}
+	if got, _ := s.Grants(ctx, "/other"); len(got) != 1 {
+		t.Errorf("revoke touched another workspace: %+v", got)
+	}
+	log, _ := s.Audit(ctx, "/w", 10)
+	if len(log) != 2 || log[0].Event != AuditRevoke || log[0].Tool != "edit" || log[1].Tool != "" || log[0].SessionID != "" {
+		t.Errorf("revocations not logged: %+v", log)
+	}
+}
+
+// A database created by the first schema version is upgraded in place, keeping its data.
+func TestMigratesVersion1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite3", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(migrations[0] + `; PRAGMA user_version = 1;
+		INSERT INTO sessions (id, project_root) VALUES ('old', '/w');`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var v int
+	s.db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	if v != len(migrations) {
+		t.Errorf("user_version = %d, want %d", v, len(migrations))
+	}
+	if _, err := s.Get(ctx, "old"); err != nil {
+		t.Errorf("old session lost: %v", err)
+	}
+	if err := s.AddAudit(ctx, AuditEntry{SessionID: "old", ProjectRoot: "/w", Event: AuditDecision, Basis: "policy"}); err != nil {
+		t.Errorf("audit after upgrade: %v", err)
 	}
 }

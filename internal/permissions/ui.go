@@ -37,9 +37,10 @@ func NewTerminalPrompter(in LineReader, out io.Writer, ws Workspace) *TerminalPr
 
 // key is what the user types to pick each choice.
 var key = map[Choice]string{
-	AllowOnce:    "y",
-	AllowSession: "a",
-	Deny:         "n",
+	AllowOnce:     "y",
+	AllowSession:  "a",
+	AllowRemember: "r",
+	Deny:          "n",
 }
 
 // Ask shows the request and reads answers until one is valid. Ctrl-C returns ErrInterrupted;
@@ -96,7 +97,7 @@ func (p *TerminalPrompter) render(pr Prompt) {
 	fmt.Fprintln(p.out, "  "+strings.Join(labels, ", "))
 }
 
-// parseAnswer reads "y", "a", or "n [reason]" (and long forms), accepting only offered choices.
+// parseAnswer reads "y", "a", "r", or "n [reason]" (and long forms), accepting only offered choices.
 func parseAnswer(line string, options []Choice) (Answer, bool) {
 	word, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
 	var choice Choice
@@ -105,6 +106,8 @@ func parseAnswer(line string, options []Choice) (Answer, bool) {
 		choice = AllowOnce
 	case "a", "always", "session":
 		choice = AllowSession
+	case "r", "remember":
+		choice = AllowRemember
 	case "n", "no":
 		choice = Deny
 	default:

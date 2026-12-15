@@ -55,6 +55,7 @@ func run() error {
 		continueLast = flag.Bool("continue", false, "resume the most recent session for this workspace")
 		resumeID     = flag.String("resume", "", "resume the session with this ID")
 		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
+		showAudit    = flag.Int("audit", 0, "print the last N permission decisions for this workspace and exit")
 	)
 	flag.Parse()
 
@@ -92,13 +93,16 @@ func run() error {
 			return fmt.Errorf("session store: %w", err)
 		}
 		defer st.Close()
-	} else if *continueLast || *resumeID != "" || *listSessions {
-		return errors.New("-continue, -resume and -sessions need the session store (-db is off)")
+	} else if *continueLast || *resumeID != "" || *listSessions || *showAudit > 0 {
+		return errors.New("-continue, -resume, -sessions and -audit need the session store (-db is off)")
 	}
 
 	ctx := context.Background()
 	if *listSessions {
 		return printSessions(ctx, st, root.Dir())
+	}
+	if *showAudit > 0 {
+		return printAudit(ctx, st, root.Dir(), *showAudit)
 	}
 
 	recorder := &sessionRecorder{store: st, root: root.Dir()}
@@ -151,14 +155,19 @@ func run() error {
 		prompter = permissions.NewTerminalPrompter(rl, os.Stdout, root)
 	}
 
+	engine := permissions.NewEngine(root, prompter)
 	a := &agent.Agent{
 		Provider:    llm,
 		Tools:       registry,
-		Permissions: permissions.NewEngine(root, prompter),
+		Permissions: engine,
 		System:      defaultSystemPrompt,
 	}
 	if st != nil {
 		a.Recorder = recorder
+		a.Auditor = recorder
+		if err := engine.UseGrantStore(ctx, &grantStore{rec: recorder}); err != nil {
+			return err
+		}
 	}
 	if resumed != nil {
 		a.Resume(resumed)
@@ -174,6 +183,9 @@ func run() error {
 		fmt.Println("session saving is off.")
 	case resumed != nil:
 		fmt.Printf("resumed session %s (%d messages). Files must be re-read before they can be edited.\n", recorder.id, len(resumed))
+	}
+	if n := len(engine.Grants()); n > 0 {
+		fmt.Printf("%d saved permission grant(s) for this workspace; /grants lists them.\n", n)
 	}
 
 	// Signal handling: SIGINT cancels the turn
@@ -208,6 +220,14 @@ func run() error {
 			} else {
 				fmt.Printf("session %s (resume with -resume %s)\n", recorder.id, recorder.id)
 			}
+			continue
+		}
+		if line == "/grants" {
+			printGrants(engine.Grants())
+			continue
+		}
+		if cmd, arg, _ := strings.Cut(line, " "); cmd == "/revoke" {
+			revoke(ctx, engine, strings.TrimSpace(arg))
 			continue
 		}
 		if line == "/usage" {
@@ -249,48 +269,6 @@ func run() error {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "turn failed: ", err)
 		}
-	}
-	return nil
-}
-
-// sessionRecorder connects the agent to the store. The session row is created on the first save, so
-// starting and quitting without a turn leaves nothing behind.
-type sessionRecorder struct {
-	store *store.Store
-	root  string
-	id    string
-}
-
-func (r *sessionRecorder) Record(ctx context.Context, firstSeq int, msgs []chat.Message, usage []agent.UsageRecord) error {
-	if r.id == "" {
-		id, err := r.store.Create(ctx, r.root)
-		if err != nil {
-			return err
-		}
-		r.id = id
-	}
-	rows := make([]store.Usage, len(usage))
-	for i, u := range usage {
-		rows[i] = store.Usage{
-			Provider: u.Provider, Model: u.Model,
-			InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-			CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
-		}
-	}
-	return r.store.Append(ctx, r.id, firstSeq, msgs, rows)
-}
-
-func printSessions(ctx context.Context, st *store.Store, root string) error {
-	sessions, err := st.List(ctx, root, 20)
-	if err != nil {
-		return err
-	}
-	if len(sessions) == 0 {
-		fmt.Printf("no saved sessions for %s\n", root)
-		return nil
-	}
-	for _, s := range sessions {
-		fmt.Printf("%s  %s  %3d msgs  %s\n", s.ID, s.UpdatedAt.Local().Format("2006-01-02 15:04"), s.Messages, s.Title)
 	}
 	return nil
 }

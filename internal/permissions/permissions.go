@@ -42,3 +42,13 @@ func (a Access) String() string {
 	}
 	return a.Op.String() + " " + a.Path
 }
+
+// ParseOp is the inverse of Op.String for the named operations.
+func ParseOp(s string) (Op, bool) {
+	for _, o := range []Op{OpRead, OpWrite, OpExec, OpNetwork} {
+		if o.String() == s {
+			return o, true
+		}
+	}
+	return 0, false
+}

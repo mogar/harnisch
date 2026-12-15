@@ -584,3 +584,90 @@ func TestResumeDoesNotReRecord(t *testing.T) {
 		t.Errorf("recorded %d messages, want 4", len(rec.msgs))
 	}
 }
+
+// memAuditor records audit entries, optionally failing.
+type memAuditor struct {
+	records []AuditRecord
+	fail    error
+}
+
+func (m *memAuditor) Audit(ctx context.Context, r AuditRecord) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if m.fail != nil {
+		return m.fail
+	}
+	m.records = append(m.records, r)
+	return nil
+}
+
+func TestAuditRecordsEveryDecision(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hi\n"), 0644)
+	srv := fakeOllama(t,
+		toolChunk("read_file", map[string]any{"path": "a.txt"})+
+			toolChunk("create_file", map[string]any{"path": "b.txt", "contents": "x"})+chunk("", true),
+		chunk("done", true),
+	)
+	defer srv.Close()
+	p := &scriptedPrompter{answers: []permissions.Answer{{Choice: permissions.Deny, Reason: "no"}}}
+	a := newTestAgent(t, srv, dir, p)
+	aud := &memAuditor{}
+	a.Auditor = aud
+	if err := a.Turn(context.Background(), "go", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(aud.records) != 2 {
+		t.Fatalf("audited %d decisions, want 2", len(aud.records))
+	}
+	r0, r1 := aud.records[0], aud.records[1]
+	if r0.Tool != "read_file" || !r0.Verdict.Allowed || r0.Verdict.Basis != permissions.BasisPolicy || len(r0.Accesses) != 1 {
+		t.Errorf("read record = %+v", r0)
+	}
+	if r1.Tool != "create_file" || r1.Verdict.Allowed || r1.Verdict.Basis != permissions.BasisUserDeny || r1.Verdict.Reason != "no" {
+		t.Errorf("create record = %+v", r1)
+	}
+	calls := a.Messages[1].ToolUses()
+	if r0.ToolUseID != calls[0].ID || string(r1.Input) != string(calls[1].Input) {
+		t.Errorf("records don't match the tool calls: %+v / %+v", aud.records, calls)
+	}
+}
+
+func TestAuditFailureBlocksToolAndStopsTurn(t *testing.T) {
+	dir := t.TempDir()
+	srv := fakeOllama(t,
+		toolChunk("create_file", map[string]any{"path": "b.txt", "contents": "x"})+chunk("", true),
+	)
+	defer srv.Close()
+	p := &scriptedPrompter{answers: []permissions.Answer{{Choice: permissions.AllowOnce}}}
+	a := newTestAgent(t, srv, dir, p)
+	a.Auditor = &memAuditor{fail: errors.New("disk full")}
+	err := a.Turn(context.Background(), "go", &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("err = %v, want audit failure", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b.txt")); !os.IsNotExist(err) {
+		t.Errorf("tool ran without an audit record (stat err: %v)", err)
+	}
+	if res := toolResults(t, a, 2); len(res) != 1 || !res[0].IsError || !strings.Contains(res[0].Content, "audit log") {
+		t.Errorf("tool results = %+v", res)
+	}
+}
+
+func TestAuditRecordsInterruptedPrompt(t *testing.T) {
+	dir := t.TempDir()
+	srv := fakeOllama(t,
+		toolChunk("create_file", map[string]any{"path": "b.txt", "contents": "x"})+chunk("", true),
+	)
+	defer srv.Close()
+	a := newTestAgent(t, srv, dir, &scriptedPrompter{err: permissions.ErrInterrupted})
+	aud := &memAuditor{}
+	a.Auditor = aud
+	if err := a.Turn(context.Background(), "go", &bytes.Buffer{}); !errors.Is(err, permissions.ErrInterrupted) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(aud.records) != 1 || aud.records[0].Verdict.Basis != permissions.BasisPromptFailed {
+		t.Errorf("records = %+v", aud.records)
+	}
+}

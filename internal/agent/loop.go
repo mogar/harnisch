@@ -34,6 +34,21 @@ type Recorder interface {
 	Record(ctx context.Context, firstSeq int, msgs []chat.Message, usage []UsageRecord) error
 }
 
+// AuditRecord is one permission decision about a tool call.
+type AuditRecord struct {
+	ToolUseID string
+	Tool      string
+	Input     json.RawMessage // as the model sent it
+	Accesses  []permissions.Access
+	Verdict   permissions.Verdict
+}
+
+// Auditor writes permission decisions to a durable log. Audit is called after every decision and
+// before the tool runs; if it fails, the tool doesn't run.
+type Auditor interface {
+	Audit(ctx context.Context, r AuditRecord) error
+}
+
 type Agent struct {
 	Provider    provider.Provider
 	Tools       *tool.Registry
@@ -41,6 +56,7 @@ type Agent struct {
 	System      string
 	MaxTurns    int
 	Recorder    Recorder // nil keeps the session in memory only
+	Auditor     Auditor  // nil keeps no audit log
 
 	Messages []chat.Message
 	Usage    provider.Usage // accumulated across the session
@@ -227,7 +243,8 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 }
 
 // execute prepares, authorizes, and runs one tool call. Failures are reported to the model in the
-// returned block; a non-nil error means the turn should stop (the permission prompt was interrupted).
+// returned block; a non-nil error means the turn should stop (the permission prompt was interrupted,
+// or the decision couldn't be written to the audit log).
 func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (chat.Block, error) {
 	fmt.Fprintf(out, "\n[tool call: %s %s]\n", call.Name, compact(call.Input))
 
@@ -244,9 +261,21 @@ func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (
 	if a.Permissions == nil {
 		return errorResult(call, "no permissions engine configured; tool calls are disabled"), nil
 	}
-	verdict, err := a.Permissions.Authorize(ctx, call.Name, prepared.Accesses())
-	if err != nil {
-		return errorResult(call, "cancelled while awaiting permission"), err
+	accesses := prepared.Accesses()
+	verdict, authErr := a.Permissions.Authorize(ctx, call.Name, accesses)
+	if a.Auditor != nil {
+		// Logged even when the prompt was interrupted, so ctx may already be cancelled.
+		rec := AuditRecord{ToolUseID: call.ID, Tool: call.Name, Input: call.Input, Accesses: accesses, Verdict: verdict}
+		if err := a.Auditor.Audit(context.WithoutCancel(ctx), rec); err != nil {
+			return errorResult(call, "the permission decision could not be written to the audit log, so the call was not run"),
+				errors.Join(authErr, fmt.Errorf("writing audit log: %w", err))
+		}
+	}
+	if verdict.Warning != "" {
+		fmt.Fprintf(out, "[warning: %s]\n", verdict.Warning)
+	}
+	if authErr != nil {
+		return errorResult(call, "cancelled while awaiting permission"), authErr
 	}
 	if !verdict.Allowed {
 		fmt.Fprintln(out, "[denied]")

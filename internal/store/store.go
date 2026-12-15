@@ -127,6 +127,41 @@ var migrations = []string{
 	);
 	CREATE INDEX usage_by_session ON usage (session_id);
 	`,
+	`
+	-- One row per permission decision, written before the tool runs, plus a row per revocation. It's a
+	-- security record, so it's append-only like messages. session_id is NULL for a revocation made
+	-- before the session saved anything.
+	CREATE TABLE audit (
+		id           INTEGER PRIMARY KEY,
+		session_id   TEXT    REFERENCES sessions (id),
+		project_root TEXT    NOT NULL,
+		event        TEXT    NOT NULL,             -- 'decision' or 'revoke'
+		tool         TEXT    NOT NULL,             -- '' on a revoke of every grant
+		tool_use_id  TEXT    NOT NULL DEFAULT '',  -- joins to the tool call in messages
+		input        TEXT    NOT NULL DEFAULT '',  -- the tool call's input JSON, as the model sent it
+		accesses     TEXT    NOT NULL DEFAULT '[]',-- JSON list of {"op", "path"}
+		allowed      INTEGER NOT NULL,
+		basis        TEXT    NOT NULL,             -- how the decision was reached, e.g. 'policy', 'user_deny'
+		reason       TEXT    NOT NULL DEFAULT '',  -- the user's reason for a denial
+		created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+	);
+	CREATE INDEX audit_by_project ON audit (project_root, id);
+	CREATE INDEX audit_by_session ON audit (session_id, id);
+	CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+		BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+	CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+		BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+
+	-- Grants the user chose to remember for a workspace. Revoking deletes the row; the audit log keeps
+	-- the history of both.
+	CREATE TABLE grants (
+		project_root TEXT NOT NULL,
+		tool         TEXT NOT NULL,
+		op           TEXT NOT NULL,
+		created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+		PRIMARY KEY (project_root, tool, op)
+	) WITHOUT ROWID;
+	`,
 }
 
 func (s *Store) migrate() error {
@@ -336,4 +371,150 @@ func makeTitle(text string) string {
 		t = string(r[:77]) + "..."
 	}
 	return t
+}
+
+// AuditEntry is one row of the audit log.
+type AuditEntry struct {
+	ID          int64
+	SessionID   string // empty if the event happened before the session saved anything
+	ProjectRoot string
+	Event       string // AuditDecision or AuditRevoke
+	Tool        string
+	ToolUseID   string
+	Input       json.RawMessage
+	Accesses    json.RawMessage
+	Allowed     bool
+	Basis       string
+	Reason      string
+	CreatedAt   time.Time
+}
+
+const (
+	AuditDecision = "decision"
+	AuditRevoke   = "revoke"
+)
+
+// AddAudit appends a permission decision to the audit log.
+func (s *Store) AddAudit(ctx context.Context, e AuditEntry) error {
+	_, err := s.addAudit(ctx, s.db, e)
+	return err
+}
+
+// execer is satisfied by both *sql.DB and *sql.Tx.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *Store) addAudit(ctx context.Context, db execer, e AuditEntry) (int64, error) {
+	accesses := e.Accesses
+	if len(accesses) == 0 {
+		accesses = json.RawMessage("[]")
+	}
+	res, err := db.ExecContext(ctx, `
+		INSERT INTO audit (session_id, project_root, event, tool, tool_use_id, input, accesses, allowed, basis, reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nullable(e.SessionID), e.ProjectRoot, e.Event, e.Tool, e.ToolUseID, string(e.Input), string(accesses),
+		e.Allowed, e.Basis, e.Reason)
+	if err != nil {
+		return 0, fmt.Errorf("writing audit log: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// Audit returns the last limit entries of a workspace's audit log, oldest first.
+func (s *Store) Audit(ctx context.Context, projectRoot string, limit int) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT * FROM (
+			SELECT id, COALESCE(session_id, ''), project_root, event, tool, tool_use_id, input, accesses,
+			       allowed, basis, reason, created_at
+			FROM audit WHERE project_root = ? ORDER BY id DESC LIMIT ?
+		) ORDER BY id`, projectRoot, limit)
+	if err != nil {
+		return nil, fmt.Errorf("reading audit log: %w", err)
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var input, accesses, created string
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.ProjectRoot, &e.Event, &e.Tool, &e.ToolUseID, &input,
+			&accesses, &e.Allowed, &e.Basis, &e.Reason, &created); err != nil {
+			return nil, err
+		}
+		e.Input, e.Accesses = json.RawMessage(input), json.RawMessage(accesses)
+		e.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Grant is a permission the user chose to remember for a workspace. Op is the permissions.Op name,
+// e.g. "write".
+type Grant struct {
+	Tool, Op  string
+	CreatedAt time.Time
+}
+
+// Grants returns a workspace's saved grants.
+func (s *Store) Grants(ctx context.Context, projectRoot string) ([]Grant, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT tool, op, created_at FROM grants WHERE project_root = ? ORDER BY tool, op`, projectRoot)
+	if err != nil {
+		return nil, fmt.Errorf("reading grants: %w", err)
+	}
+	defer rows.Close()
+	var out []Grant
+	for rows.Next() {
+		var g Grant
+		var created string
+		if err := rows.Scan(&g.Tool, &g.Op, &created); err != nil {
+			return nil, err
+		}
+		g.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// SaveGrant remembers a grant for a workspace. Saving one that exists already is not an error.
+func (s *Store) SaveGrant(ctx context.Context, projectRoot, tool, op string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO grants (project_root, tool, op) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+		projectRoot, tool, op)
+	if err != nil {
+		return fmt.Errorf("saving grant: %w", err)
+	}
+	return nil
+}
+
+// RevokeGrants deletes a workspace's saved grants for tool, or all of them when tool is "", and logs
+// the revocation in the audit log in the same transaction. sessionID may be empty.
+func (s *Store) RevokeGrants(ctx context.Context, projectRoot, sessionID, tool string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
+		DELETE FROM grants WHERE project_root = ? AND (? = '' OR tool = ?)`, projectRoot, tool, tool)
+	if err != nil {
+		return 0, fmt.Errorf("revoking grants: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if _, err := s.addAudit(ctx, tx, AuditEntry{
+		SessionID: sessionID, ProjectRoot: projectRoot, Event: AuditRevoke, Tool: tool, Basis: "user",
+	}); err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }

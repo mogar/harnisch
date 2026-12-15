@@ -3,6 +3,7 @@ package permissions
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -10,7 +11,8 @@ import (
 // Policy, evaluated per access; a call runs only if every access is allowed:
 //
 //	read inside the workspace   → allow
-//	write inside the workspace  → allow with a session grant for the tool, otherwise ask (once or session)
+//	write inside the workspace  → allow with a session or saved grant for the tool, otherwise ask (once,
+//	                              session, or remember for this workspace when a GrantStore is set)
 //	anything else               → ask (once only); this covers paths outside the workspace, missing or
 //	                              relative paths, exec, network, and unknown ops
 //
@@ -28,6 +30,7 @@ const (
 	Deny Choice = iota
 	AllowOnce
 	AllowSession
+	AllowRemember // a session grant that is also saved for future sessions in this workspace
 )
 
 func (c Choice) String() string {
@@ -38,6 +41,8 @@ func (c Choice) String() string {
 		return "allow once"
 	case AllowSession:
 		return "allow for session"
+	case AllowRemember:
+		return "remember for this workspace"
 	default:
 		return fmt.Sprintf("choice(%d)", int(c))
 	}
@@ -63,17 +68,53 @@ type Prompter interface {
 	Ask(ctx context.Context, p Prompt) (Answer, error)
 }
 
+// Basis records how a verdict was reached, for the audit log.
+type Basis string
+
+const (
+	BasisPolicy       Basis = "policy"        // every access is a read inside the workspace
+	BasisSessionGrant Basis = "session_grant" // covered by a grant made earlier this session
+	BasisSavedGrant   Basis = "saved_grant"   // covered by a grant saved in an earlier session
+	BasisUserOnce     Basis = "user_once"
+	BasisUserSession  Basis = "user_session"
+	BasisUserRemember Basis = "user_remember"
+	BasisUserDeny     Basis = "user_deny"
+	BasisNoPrompter   Basis = "no_prompter"   // approval was needed but nobody could be asked
+	BasisPromptFailed Basis = "prompt_failed" // the prompt was interrupted or failed
+)
+
 // Verdict is the outcome of an authorization. When Allowed is false, Message explains why, worded for
-// the model.
+// the model. Reason is the user's own reason for a denial, if they gave one. Warning, when set, is
+// something the user should be told (e.g. a grant couldn't be saved).
 type Verdict struct {
 	Allowed bool
 	Message string
+	Basis   Basis
+	Reason  string
+	Warning string
 }
 
-// grant is a session-wide approval of one tool writing inside the workspace.
-type grant struct {
-	tool string
-	op   Op
+// Grant is a standing approval for one tool to perform one kind of access inside the workspace.
+// Only write grants have an effect; reads inside the workspace need no grant, and nothing else can be
+// granted beyond a single call.
+type Grant struct {
+	Tool string
+	Op   Op
+}
+
+// GrantInfo describes a grant held by the engine.
+type GrantInfo struct {
+	Grant
+	Saved bool // saved for future sessions, not just this one
+}
+
+// GrantStore keeps grants across sessions. Implementations are scoped to one workspace.
+type GrantStore interface {
+	Grants(ctx context.Context) ([]Grant, error)
+	SaveGrant(ctx context.Context, g Grant) error
+	// RevokeGrants deletes the saved grants of tool, or all of them when tool is "", and reports how
+	// many were deleted.
+	RevokeGrants(ctx context.Context, tool string) (int, error)
 }
 
 // Engine authorizes tool calls against the policy above and remembers session grants.
@@ -82,77 +123,168 @@ type Engine struct {
 	workspace Workspace
 	prompter  Prompter // nil denies anything that needs approval
 
+	store GrantStore // nil offers no remember option
+
 	mu     sync.Mutex
-	grants map[grant]struct{}
+	grants map[Grant]bool // value: saved in the store
 }
 
 func NewEngine(ws Workspace, p Prompter) *Engine {
 	return &Engine{
 		workspace: ws,
 		prompter:  p,
-		grants:    make(map[grant]struct{}),
+		grants:    make(map[Grant]bool),
 	}
+}
+
+// UseGrantStore loads the workspace's saved grants and saves future "remember" answers to gs.
+func (e *Engine) UseGrantStore(ctx context.Context, gs GrantStore) error {
+	saved, err := gs.Grants(ctx)
+	if err != nil {
+		return fmt.Errorf("loading saved grants: %w", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.store = gs
+	for _, g := range saved {
+		e.grants[g] = true
+	}
+	return nil
+}
+
+// Grants lists the grants in effect, sorted by tool.
+func (e *Engine) Grants() []GrantInfo {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]GrantInfo, 0, len(e.grants))
+	for g, saved := range e.grants {
+		out = append(out, GrantInfo{Grant: g, Saved: saved})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Tool != out[j].Tool {
+			return out[i].Tool < out[j].Tool
+		}
+		return out[i].Op < out[j].Op
+	})
+	return out
+}
+
+// Revoke removes tool's grants, both session and saved, or every grant when tool is "". It reports
+// how many grants were removed. Session grants are dropped even if deleting the saved ones fails.
+func (e *Engine) Revoke(ctx context.Context, tool string) (int, error) {
+	e.mu.Lock()
+	n := 0
+	for g := range e.grants {
+		if tool == "" || g.Tool == tool {
+			delete(e.grants, g)
+			n++
+		}
+	}
+	gs := e.store
+	e.mu.Unlock()
+	if gs == nil {
+		return n, nil
+	}
+	if _, err := gs.RevokeGrants(ctx, tool); err != nil {
+		return n, fmt.Errorf("deleting saved grants: %w", err)
+	}
+	return n, nil
 }
 
 // Authorize decides whether a call of the named tool with the given accesses may run, prompting the
 // user when policy requires it. A non-nil error means the prompt itself failed (e.g. ctx was
 // cancelled); the verdict is then always a denial.
 func (e *Engine) Authorize(ctx context.Context, tool string, accesses []Access) (Verdict, error) {
-	pending, sessionable := e.pending(tool, accesses)
+	pending, sessionable, basis := e.pending(tool, accesses)
 	if len(accesses) > 0 && len(pending) == 0 {
-		return Verdict{Allowed: true}, nil
+		return Verdict{Allowed: true, Basis: basis}, nil
 	}
 	if len(accesses) == 0 {
 		sessionable = false
 	}
 
 	if e.prompter == nil {
-		return denied(tool, pending, "no way to ask the user for approval"), nil
+		v := denied(tool, pending, "no way to ask the user for approval")
+		v.Basis = BasisNoPrompter
+		return v, nil
 	}
 
+	e.mu.Lock()
+	gs := e.store
+	e.mu.Unlock()
 	options := []Choice{AllowOnce}
 	if sessionable {
 		options = append(options, AllowSession)
+		if gs != nil {
+			options = append(options, AllowRemember)
+		}
 	}
 	options = append(options, Deny)
 
 	answer, err := e.prompter.Ask(ctx, Prompt{Tool: tool, Accesses: pending, Options: options})
 	if err != nil {
-		return denied(tool, pending, "the approval prompt failed"), err
+		v := denied(tool, pending, "the approval prompt failed")
+		v.Basis = BasisPromptFailed
+		return v, err
 	}
 
-	switch answer.Choice {
-	case AllowSession:
-		// The prompter may only pick what was offered; treat an unoffered session grant as once.
-		if sessionable {
-			e.mu.Lock()
-			for _, a := range pending {
-				e.grants[grant{tool: tool, op: a.Op}] = struct{}{}
+	// The prompter may only pick what was offered; an unoffered grant counts as allow once.
+	choice := answer.Choice
+	if (choice == AllowSession || choice == AllowRemember) && !offered(options, choice) {
+		choice = AllowOnce
+	}
+
+	switch choice {
+	case AllowSession, AllowRemember:
+		v := Verdict{Allowed: true, Basis: BasisUserSession}
+		saved := false
+		if choice == AllowRemember {
+			v.Basis = BasisUserRemember
+			saved = true
+			for _, g := range grantsFor(tool, pending) {
+				if err := gs.SaveGrant(context.WithoutCancel(ctx), g); err != nil {
+					saved = false
+					v.Warning = fmt.Sprintf("could not save the grant for %s (%v); it applies to this session only", tool, err)
+					break
+				}
 			}
-			e.mu.Unlock()
 		}
-		return Verdict{Allowed: true}, nil
+		e.mu.Lock()
+		for _, g := range grantsFor(tool, pending) {
+			e.grants[g] = e.grants[g] || saved
+		}
+		e.mu.Unlock()
+		return v, nil
 	case AllowOnce:
-		return Verdict{Allowed: true}, nil
+		return Verdict{Allowed: true, Basis: BasisUserOnce}, nil
 	default:
-		return denied(tool, pending, answer.Reason), nil
+		v := denied(tool, pending, answer.Reason)
+		v.Basis = BasisUserDeny
+		v.Reason = answer.Reason
+		return v, nil
 	}
 }
 
-// pending returns the accesses that need the user's approval, and whether all of them are eligible
-// for a session grant.
-func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sessionable bool) {
+// pending returns the accesses that need the user's approval, whether all of them are eligible for a
+// grant, and, for accesses that need no approval, the strongest basis that allowed them.
+func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sessionable bool, basis Basis) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	sessionable = true
+	basis = BasisPolicy
 	for _, a := range accesses {
 		inside := a.Path != "" && e.workspace.Contains(a.Path)
 		switch {
 		case a.Op == OpRead && inside:
 			continue
 		case a.Op == OpWrite && inside:
-			if _, ok := e.grants[grant{tool: tool, op: OpWrite}]; ok {
+			if saved, ok := e.grants[Grant{Tool: tool, Op: OpWrite}]; ok {
+				if saved {
+					basis = BasisSavedGrant
+				} else if basis == BasisPolicy {
+					basis = BasisSessionGrant
+				}
 				continue
 			}
 		default:
@@ -160,7 +292,29 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 		}
 		pending = append(pending, a)
 	}
-	return pending, sessionable
+	return pending, sessionable, basis
+}
+
+// grantsFor returns the distinct grants that cover accesses.
+func grantsFor(tool string, accesses []Access) []Grant {
+	var out []Grant
+	seen := map[Op]bool{}
+	for _, a := range accesses {
+		if !seen[a.Op] {
+			seen[a.Op] = true
+			out = append(out, Grant{Tool: tool, Op: a.Op})
+		}
+	}
+	return out
+}
+
+func offered(options []Choice, c Choice) bool {
+	for _, o := range options {
+		if o == c {
+			return true
+		}
+	}
+	return false
 }
 
 func denied(tool string, accesses []Access, reason string) Verdict {
