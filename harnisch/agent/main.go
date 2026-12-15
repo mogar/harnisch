@@ -4,6 +4,7 @@
 //
 //	agent -model qwen3.5:35b -root ~/code/project
 //	agent -provider anthropic -effort high -root ~/code/project
+//	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
 package main
 
 import (
@@ -24,6 +25,7 @@ import (
 	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/provider/anthropic"
 	"github.com/mogar/harnisch/internal/provider/ollama"
+	"github.com/mogar/harnisch/internal/sandbox"
 	"github.com/mogar/harnisch/internal/store"
 	"github.com/mogar/harnisch/internal/tool"
 )
@@ -56,6 +58,8 @@ func run() error {
 		resumeID     = flag.String("resume", "", "resume the session with this ID")
 		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
 		showAudit    = flag.Int("audit", 0, "print the last N permission decisions for this workspace and exit")
+		noBash       = flag.Bool("no-bash", false, "don't offer the sandboxed bash tool")
+		sandboxNet   = flag.Bool("sandbox-net", false, "give sandboxed commands network access")
 	)
 	flag.Parse()
 
@@ -133,14 +137,33 @@ func run() error {
 		recorder.id = id
 	}
 
-	registry := tool.NewRegistry()
-	for _, t := range []tool.Tool{
+	tools := []tool.Tool{
 		tool.ReadFile{Root: root},
 		tool.ListDir{Root: root},
 		tool.FindReplaceInFile{Root: root},
 		tool.Grep{Root: root},
 		tool.CreateFile{Root: root},
-	} {
+	}
+	// The bash tool only exists if the sandbox works; commands never run unsandboxed.
+	var bashNote string
+	if !*noBash {
+		home, err := sandbox.HomeFor(root.Dir())
+		if err != nil {
+			return err
+		}
+		cfg := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: *sandboxNet}
+		if err := cfg.Check(ctx); err != nil {
+			bashNote = fmt.Sprintf("bash tool disabled: %v", err)
+		} else {
+			tools = append(tools, tool.Bash{Root: root, Sandbox: cfg})
+			bashNote = "bash commands run sandboxed, without network access."
+			if *sandboxNet {
+				bashNote = "bash commands run sandboxed, WITH network access."
+			}
+		}
+	}
+	registry := tool.NewRegistry()
+	for _, t := range tools {
 		if err := registry.Register(t); err != nil {
 			return err
 		}
@@ -183,6 +206,9 @@ func run() error {
 		fmt.Println("session saving is off.")
 	case resumed != nil:
 		fmt.Printf("resumed session %s (%d messages). Files must be re-read before they can be edited.\n", recorder.id, len(resumed))
+	}
+	if bashNote != "" {
+		fmt.Println(bashNote)
 	}
 	if n := len(engine.Grants()); n > 0 {
 		fmt.Printf("%d saved permission grant(s) for this workspace; /grants lists them.\n", n)

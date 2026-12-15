@@ -139,3 +139,21 @@ func TestTerminalPrompterCancelledContext(t *testing.T) {
 func TestLineeditReaderIsLineReader(t *testing.T) {
 	var _ LineReader = (*lineedit.Reader)(nil)
 }
+
+func TestTerminalPrompterShowsDetailSafely(t *testing.T) {
+	cmd := "rm -rf build\nls\rgo test ./...\x1b[2K\u202egnp.exe"
+	pr := Prompt{Tool: "bash", Accesses: []Access{{Op: OpExec, Path: ws, Detail: cmd}}, Options: onceOrDeny}
+	_, _, out, _ := ask(t, pr, line{text: "n"})
+	for _, want := range []string{
+		"exec    " + ws + "\n",
+		"    | rm -rf build\n",
+		`    | ls\x0dgo test ./...\x1b[2K\u202egnp.exe` + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.ContainsAny(out, "\r\x1b\u202e") {
+		t.Errorf("raw control or formatting characters reached the terminal: %q", out)
+	}
+}

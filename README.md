@@ -5,7 +5,7 @@
 * multi-line support in input
 * on maxTurns expiration, request to continue instead of stopping
 * on successful edit, provide only a snippet around the change instead of the whole file
-* a tool to analyze or review the session database (sessions, usage, audit log, grants)
+* print bash output in real time
 
 ## Future Features
 
@@ -65,6 +65,28 @@ entry for the affected tool (or `all tools`).
 ```sh
 ./bin/agent -audit 50 -root ~/some/project          # last 50 decisions for a workspace
 ```
+
+## Bash tool and sandbox
+
+The `bash` tool runs commands inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox (`apt install bubblewrap`). Every command asks for approval and shows the exact command;
+there is no session or saved grant for commands. In the sandbox:
+
+* only the workspace is writable; `/usr`, `/etc` and `/opt` are read-only and nothing else exists
+  (your home directory, other disks, and `/run` sockets such as ssh-agent are invisible)
+* no network unless started with `-sandbox-net`
+* the environment is cleared, so API keys don't leak into commands
+* it can't see or signal other processes, gain privileges, or type into your terminal
+* `HOME` is a per-workspace directory under `~/.cache/harnisch/sandbox/`, kept between commands so
+  build caches persist; `/tmp` is fresh each time
+* commands time out (2 minutes by default, 10 at most), and Ctrl-C or a timeout kills everything
+  the command started
+
+If bubblewrap is missing or doesn't work (e.g. blocked by AppArmor), the bash tool is disabled; it
+never falls back to running unsandboxed. `-no-bash` turns it off.
+
+Not yet limited: CPU, memory and process count. A runaway command can still use the whole machine
+until it times out.
 
 ## Models Providers Supported
 

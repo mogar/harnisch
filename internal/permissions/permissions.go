@@ -31,9 +31,12 @@ func (o Op) String() string {
 
 // Access is one thing a tool call will touch.
 // Path is absolute with symlinks resolved; it is empty for operations that don't act on a path.
+// Detail is what the user needs to see to judge the access beyond its path, e.g. the command an exec
+// runs. Policy never looks at it.
 type Access struct {
-	Op   Op
-	Path string
+	Op     Op
+	Path   string
+	Detail string
 }
 
 func (a Access) String() string {

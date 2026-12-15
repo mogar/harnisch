@@ -50,8 +50,9 @@ func (r *sessionRecorder) Record(ctx context.Context, firstSeq int, msgs []chat.
 
 // auditAccess is how an access is stored in the audit log.
 type auditAccess struct {
-	Op   string `json:"op"`
-	Path string `json:"path,omitempty"`
+	Op     string `json:"op"`
+	Path   string `json:"path,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 func (r *sessionRecorder) Audit(ctx context.Context, rec agent.AuditRecord) error {
@@ -60,7 +61,7 @@ func (r *sessionRecorder) Audit(ctx context.Context, rec agent.AuditRecord) erro
 	}
 	acc := make([]auditAccess, len(rec.Accesses))
 	for i, a := range rec.Accesses {
-		acc[i] = auditAccess{Op: a.Op.String(), Path: a.Path}
+		acc[i] = auditAccess{Op: a.Op.String(), Path: a.Path, Detail: a.Detail}
 	}
 	accJSON, err := json.Marshal(acc)
 	if err != nil {
@@ -156,6 +157,9 @@ func printAudit(ctx context.Context, st *store.Store, root string, limit int) er
 		parts := make([]string, len(acc))
 		for i, a := range acc {
 			parts[i] = strings.TrimSpace(a.Op + " " + a.Path)
+			if a.Detail != "" {
+				parts[i] += fmt.Sprintf(" %q", a.Detail)
+			}
 		}
 		line := fmt.Sprintf("%s  %s  %s  %-13s %s (%s)", when, session, verdict, e.Basis, e.Tool, strings.Join(parts, ", "))
 		if e.Reason != "" {
