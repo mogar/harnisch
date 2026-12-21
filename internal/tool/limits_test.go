@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // readAll reads path in as many parts as it takes, following each part's note on where to read on.
@@ -23,10 +25,10 @@ func readAll(t *testing.T, root *Root, path string) {
 
 func TestResultLimit(t *testing.T) {
 	for _, tc := range []struct{ window, want int }{
-		{0, MaxResultBytes},         // unknown
-		{24576, 2457 * 4},           // a tenth of the window, at 4 bytes per token
-		{1000, minResultBytes},      // never below the floor
-		{1_000_000, MaxResultBytes}, // nor above the cap
+		{0, MaxResultBytes},           // unknown
+		{24576, 2457 * 4},             // a tenth of the window, at 4 bytes per token
+		{1000, tuning.MinResultBytes}, // never below the floor
+		{1_000_000, MaxResultBytes},   // nor above the cap
 	} {
 		if got := ResultLimit(tc.window); got != tc.want {
 			t.Errorf("ResultLimit(%d) = %d, want %d", tc.window, got, tc.want)

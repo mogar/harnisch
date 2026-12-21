@@ -187,6 +187,10 @@ To make the window last:
   keeps everything.
 - Lines the model saw only in trimmed output no longer count as read, so it must read them again
   before editing them.
+- If the model re-runs calls whose output was trimmed (two by default: the same tool with the same
+  input, after the trim), it is going round in a loop of reading and losing the same files. The
+  harness then summarizes the conversation instead of trimming more, so what it learned from them is
+  kept.
 - If trimming can't bring a request under 70%, the conversation is compacted: the model writes a
   summary of the earlier part (the user's requests and constraints, what was done and learned, the
   files involved, decisions, and the next step), which replaces it. The latest messages, up to a fifth
@@ -196,6 +200,9 @@ To make the window last:
   window.
 - `/compact [focus]` compacts on demand; the optional focus says what the summary should pay most
   attention to, e.g. `/compact the failing parser tests`.
+- All the thresholds and sizes above are in [internal/tuning](internal/tuning/tuning.go), with notes
+  on what each one changes and which to adjust for common symptoms (read loops, frequent trimming,
+  forgetting after a compaction).
 - A compaction is stored as a marker message in the session, so the history stays append-only and
   complete, and a resumed session continues from the summary. Files read before a compaction must be
   read again before they can be edited.

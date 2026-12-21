@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // Root is the workspace directory. Tools use it to resolve paths; it does not restrict them. Whether a
@@ -383,9 +384,6 @@ func render(text string, from, limit, budget int) (out string, shownFrom, shownT
 	return out, from, last
 }
 
-// editContext is how many unchanged lines an edit's result shows on each side of a change.
-const editContext = 5
-
 // renderEdits shows the lines of the edited text around each change, numbered, within budget bytes.
 // spans are the changes as replaceText reports them, in the old text's line numbers. It returns the
 // result and the lines it shows.
@@ -402,7 +400,7 @@ func renderEdits(text string, spans []editSpan, budget int) (string, []lineRange
 		from := sp.from + shift
 		to := max(sp.to+shift+sp.delta, from) // a deletion leaves no lines; show where it was
 		shift += sp.delta
-		windows = addRange(windows, max(1, from-editContext), min(n, to+editContext))
+		windows = addRange(windows, max(1, from-tuning.EditContext), min(n, to+tuning.EditContext))
 	}
 
 	var b strings.Builder
@@ -646,7 +644,7 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 			changes = fmt.Sprintf("%d changes", len(spans))
 		}
 		return fmt.Sprintf("Edited %s (%s); it now has %d lines. The changed lines, with up to %d lines around each:\n%s",
-			params.Path, changes, len(splitLines(newData)), editContext, snippet), nil
+			params.Path, changes, len(splitLines(newData)), tuning.EditContext, snippet), nil
 	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
 }
 

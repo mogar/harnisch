@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // runAs runs a tool call as the call with the given ID.
@@ -58,7 +60,7 @@ func TestForgetCallsForgetsWhatTheyShowed(t *testing.T) {
 
 func TestEditDropsReplacedLinesFromOtherViews(t *testing.T) {
 	root, _ := newWorkspace(t)
-	root.SetResultLimit(minResultBytes)
+	root.SetResultLimit(tuning.MinResultBytes)
 	writeFile(t, root, "f.txt", numbered(10))
 	if _, err := runAs(t, "r", ReadFile{Root: root}, map[string]any{"path": "f.txt"}); err != nil {
 		t.Fatal(err)

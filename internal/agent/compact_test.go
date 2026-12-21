@@ -13,6 +13,7 @@ import (
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/tool"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 func say(role chat.Role, text string) chat.Message {
@@ -230,7 +231,7 @@ func TestTurnCompactsWhenTrimmingIsNotEnough(t *testing.T) {
 	if !strings.Contains(out.String(), "summarizing the earlier conversation") {
 		t.Errorf("output = %q", out.String())
 	}
-	if use := a.ContextUse(); use.Tokens*100 >= use.Limit*trimTo {
+	if use := a.ContextUse(); use.Tokens*100 >= use.Limit*tuning.TrimTo {
 		t.Errorf("after compacting the context is %s", use)
 	}
 }

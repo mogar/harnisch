@@ -11,6 +11,7 @@ import (
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider/ollama"
 	"github.com/mogar/harnisch/internal/tool"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // step is one tool call and its result in a test history.
@@ -67,7 +68,7 @@ func TestTrimRemovesOldOutputUntilWellUnder(t *testing.T) {
 			t.Errorf("trimmed %s: %v", id, ids)
 		}
 	}
-	if got := a.fill(); got > trimTo && len(ids) < 3 {
+	if got := a.fill(); got > tuning.TrimTo && len(ids) < 3 {
 		t.Errorf("stopped at %d%% with candidates left: %v", got, ids)
 	}
 
@@ -76,7 +77,7 @@ func TestTrimRemovesOldOutputUntilWellUnder(t *testing.T) {
 		t.Error("the stored output was changed")
 	}
 	sent := a.requestMessages(len(a.Messages))
-	if r := sent[2].Blocks[0].(chat.ToolResult); r.Content != trimmedResult || r.ID != "c1" {
+	if r := sent[2].Blocks[0].(chat.ToolResult); r.Content != tuning.TrimmedResult || r.ID != "c1" {
 		t.Errorf("sent result = %+v", r)
 	}
 	if r := sent[len(sent)-1].Blocks[0].(chat.ToolResult); len(r.Content) != 1000 {
@@ -93,9 +94,9 @@ func TestTrimStopsOnceUnderTarget(t *testing.T) {
 		step{"c5", "read_file", `{"path":"e"}`, 300},
 	), 80)
 	if ids := a.trim(len(a.Messages), nil); !slices.Equal(ids, []string{"c1", "c2"}) {
-		t.Errorf("trimmed %v, want the oldest until under %d%%", ids, trimTo)
+		t.Errorf("trimmed %v, want the oldest until under %d%%", ids, tuning.TrimTo)
 	}
-	if got := a.fill(); got > trimTo {
+	if got := a.fill(); got > tuning.TrimTo {
 		t.Errorf("fill after trimming = %d%%", got)
 	}
 	// Under the threshold now, so the next request trims nothing.
@@ -106,7 +107,7 @@ func TestTrimStopsOnceUnderTarget(t *testing.T) {
 
 func TestNoTrimBelowThresholdOrWithoutALimit(t *testing.T) {
 	steps := []step{{"c1", "read_file", `{"path":"a"}`, 5000}, {"c2", "x", `{}`, 1}, {"c3", "x", `{}`, 1}, {"c4", "x", `{}`, 1}}
-	if ids := trimAgent(history(steps...), trimAt-5).trim(0, nil); ids != nil {
+	if ids := trimAgent(history(steps...), tuning.TrimAt-5).trim(0, nil); ids != nil {
 		t.Errorf("trimmed below the threshold: %v", ids)
 	}
 	a := trimAgent(history(steps...), 95)
@@ -161,7 +162,7 @@ func TestTurnTrimsBeforeSending(t *testing.T) {
 	a.ForgetOutputs = func(ids []string) { forgotten = append(forgotten, ids...) }
 	// Size the window so the next request would fill about 80% of it, at the default rate.
 	size := requestBytes(a.System, a.toolSpecs(), a.Messages)
-	a.Provider.(*ollama.Client).NumCtx = int(float64(size)/defaultBytesPerToken) * 100 / 80
+	a.Provider.(*ollama.Client).NumCtx = int(float64(size)/tuning.DefaultBytesPerToken) * 100 / 80
 
 	var out bytes.Buffer
 	if err := a.Turn(t.Context(), "next", &out); err != nil {
@@ -187,4 +188,81 @@ func keys(m map[string]bool) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func TestOnlyCallsAfterATrimCountAsRepeats(t *testing.T) {
+	a := trimAgent(history(
+		step{"c1", "read_file", `{"path":"a"}`, 1000},
+		step{"c2", "read_file", `{"path":"b"}`, 1000},
+		step{"c3", "read_file", `{"path":"a"}`, 1000}, // repeats c1, but before anything was trimmed
+		step{"c4", "read_file", `{"path":"c"}`, 1000},
+		step{"c5", "read_file", `{"path":"d"}`, 1000},
+		step{"c6", "read_file", `{"path":"e"}`, 1000},
+	), 75)
+	if ids := a.trim(len(a.Messages), nil); !slices.Contains(ids, "c1") {
+		t.Fatalf("trimmed %v", ids)
+	}
+	if n := a.trimmedRepeats(); n != 0 {
+		t.Errorf("repeats right after trimming = %d, want 0", n)
+	}
+	a.Messages = append(a.Messages, history(step{"c7", "read_file", `{"path":"a"}`, 1000})[1:]...)
+	if n := a.trimmedRepeats(); n != 1 {
+		t.Errorf("repeats after reading a again = %d, want 1", n)
+	}
+}
+
+// rereadAgent returns an agent whose model read files f1 and f2, had their output trimmed, then read
+// them again (or, with one repeat, f1 and another file), so the next request fills 80% of the window.
+func rereadAgent(repeats int) (*Agent, *scriptedProvider) {
+	second := `{"path":"f2"}`
+	if repeats == 1 {
+		second = `{"path":"f9"}`
+	}
+	msgs := history(
+		step{"c1", "read_file", `{"path":"f1"}`, 3000},
+		step{"c2", "read_file", `{"path":"f2"}`, 3000},
+		step{"c3", "read_file", `{"path":"f3"}`, 3000},
+		step{"c4", "read_file", `{"path":"f4"}`, 3000},
+		step{"r1", "read_file", `{"path":"f1"}`, 3000},
+		step{"r2", "read_file", second, 3000},
+		step{"c7", "read_file", `{"path":"f7"}`, 3000},
+		step{"c8", "read_file", `{"path":"f8"}`, 3000},
+	)
+	a, p := compactAgent(msgs, 0, answer("SUMMARY"))
+	a.trimmed = map[string]bool{"c1": true, "c2": true}
+	a.trimmedAt = map[string]int{}
+	for _, m := range msgs[1:5] { // c1 and c2, trimmed before r1 was made
+		for _, u := range m.ToolUses() {
+			a.trimmedAt[callKey(u)] = 5
+		}
+	}
+	p.caps.MaxInputTokens = requestBytes("", nil, a.requestMessages(len(msgs))) * 100 / 80
+	return a, p
+}
+
+func TestReRunningTrimmedCallsCompacts(t *testing.T) {
+	a, p := rereadAgent(2)
+	var out bytes.Buffer
+	if err := a.makeRoom(t.Context(), &out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.reqs) != 1 || p.reqs[0].System != summarySystem {
+		t.Fatalf("requests = %d, want the summary request", len(p.reqs))
+	}
+	if !strings.Contains(out.String(), "2 tool call(s) were run again") {
+		t.Errorf("output = %q", out.String())
+	}
+	if _, ok := a.lastCompaction(); !ok || a.trimmedAt != nil {
+		t.Errorf("no compaction, or repeats still counted (%v)", a.trimmedAt)
+	}
+
+	// One repeat isn't a loop yet: trimming goes on as usual.
+	a, p = rereadAgent(1)
+	out.Reset()
+	if err := a.makeRoom(t.Context(), &out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.reqs) != 0 || !strings.Contains(out.String(), "removed the output of") {
+		t.Errorf("requests = %d, output = %q", len(p.reqs), out.String())
+	}
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // Context window accounting. Providers report how many tokens a request used only after it has been
@@ -13,10 +14,6 @@ import (
 // next request has to be estimated before sending it. The estimate converts the request's size in bytes
 // to tokens at the rate the provider's last report showed. Before any report the rate is a guess that
 // errs towards too many tokens.
-
-// defaultBytesPerToken is the guess used before a request has been measured. Code and JSON run at
-// about 3-4 bytes per token for current tokenizers; the low end overestimates rather than under.
-const defaultBytesPerToken = 3.0
 
 // A measured rate outside these bounds means the provider didn't count the whole prompt (e.g. it left
 // out tokens it had cached), so the measurement is ignored.
@@ -49,7 +46,7 @@ func (m *contextMeter) observe(reqBytes int, u provider.Usage) {
 func (m *contextMeter) estimate(reqBytes int) int {
 	rate := m.bytesPerToken
 	if rate == 0 {
-		rate = defaultBytesPerToken
+		rate = tuning.DefaultBytesPerToken
 	}
 	return int(math.Ceil(float64(reqBytes) / rate))
 }
@@ -113,7 +110,7 @@ func (a *Agent) requestMessages(start int) []chat.Message {
 				}
 			case chat.ToolResult:
 				if a.trimmed[b.ID] {
-					b.Content = trimmedResult
+					b.Content = tuning.TrimmedResult
 				}
 				kept.Blocks = append(kept.Blocks, b)
 			case chat.ToolUse:

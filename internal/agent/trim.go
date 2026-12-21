@@ -8,24 +8,14 @@ import (
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // Trimming old tool output. Once a request would fill most of the context window, the output of older
 // tool calls is replaced with a short note, oldest first, until the conversation is well under the
 // limit again; the stored history keeps everything. Trimming in large steps, rather than a little
 // before every request, keeps the start of the conversation the same from one request to the next,
-// which the providers' prompt caches depend on.
-
-const (
-	trimAt          = 70  // percent of the window at which old tool output is trimmed
-	trimTo          = 40  // percent of the window it is trimmed down to
-	keepRecentSteps = 3   // the tool results of this many latest steps are never trimmed
-	minTrimBytes    = 256 // smaller results aren't worth trimming, and errors are often this short
-	maxInputString  = 256 // a trimmed call's string inputs longer than this are shortened
-)
-
-// trimmedResult replaces the output of a trimmed tool call.
-const trimmedResult = "[this output was removed to save room in the context window; call the tool again if you need it]"
+// which the providers' prompt caches depend on. The settings are in package tuning.
 
 // trimmedString replaces a long string input of a trimmed tool call.
 func trimmedString(n int) string {
@@ -33,14 +23,14 @@ func trimmedString(n int) string {
 }
 
 // trim marks the output of older tool calls as trimmed if the request for the turn starting at message
-// start of the window would fill trimAt percent of it. It returns the IDs of the calls it trimmed.
+// start of the window would fill tuning.TrimAt percent of it. It returns the IDs of the calls it trimmed.
 func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 	limit := a.Provider.Capabilities().MaxInputTokens
 	if limit <= 0 {
 		return nil
 	}
 	size := requestBytes(a.System, specs, a.requestMessages(start))
-	if a.meter.estimate(size)*100 < limit*trimAt {
+	if a.meter.estimate(size)*100 < limit*tuning.TrimAt {
 		return nil
 	}
 
@@ -81,10 +71,10 @@ func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 	for _, m := range msgs[:protectedFrom(msgs)] {
 		for _, b := range m.Blocks {
 			r, ok := b.(chat.ToolResult)
-			if !ok || a.trimmed[r.ID] || len(r.Content) < minTrimBytes {
+			if !ok || a.trimmed[r.ID] || len(r.Content) < tuning.MinTrimBytes {
 				continue
 			}
-			c := candidate{id: r.ID, saving: len(r.Content) - len(trimmedResult)}
+			c := candidate{id: r.ID, saving: len(r.Content) - len(tuning.TrimmedResult)}
 			if call := calls[r.ID]; call != nil {
 				c.repeated = call.repeated
 				if !call.signed {
@@ -98,7 +88,7 @@ func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 
 	var ids []string
 	for _, c := range cands {
-		if a.meter.estimate(size)*100 <= limit*trimTo {
+		if a.meter.estimate(size)*100 <= limit*tuning.TrimTo {
 			break
 		}
 		if c.saving <= 0 {
@@ -107,15 +97,44 @@ func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 		if a.trimmed == nil {
 			a.trimmed = make(map[string]bool)
 		}
+		if a.trimmedAt == nil {
+			a.trimmedAt = make(map[string]int)
+		}
 		a.trimmed[c.id] = true
+		if call := calls[c.id]; call != nil {
+			if _, seen := a.trimmedAt[callKey(call.use)]; !seen {
+				a.trimmedAt[callKey(call.use)] = len(a.Messages)
+			}
+		}
 		ids = append(ids, c.id)
 		size -= c.saving
 	}
 	return ids
 }
 
+// trimmedRepeats counts the calls since the last compaction that re-run a call after its output was
+// trimmed: the same tool with the same input, made after the trim. A few of these mean trimming is
+// being undone, e.g. the model reads files, they are trimmed, and it reads them again.
+func (a *Agent) trimmedRepeats() int {
+	if len(a.trimmedAt) == 0 {
+		return 0
+	}
+	n := 0
+	for i := a.liveFrom(); i < len(a.Messages); i++ {
+		if a.Messages[i].Role != chat.RoleAssistant {
+			continue
+		}
+		for _, u := range a.Messages[i].ToolUses() {
+			if at, ok := a.trimmedAt[callKey(u)]; ok && i >= at {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 // protectedFrom returns the index of the first message whose tool results may not be trimmed: those of
-// the latest keepRecentSteps steps, which the model is most likely still working from.
+// the latest tuning.KeepRecentSteps steps, which the model is most likely still working from.
 func protectedFrom(msgs []chat.Message) int {
 	steps := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -125,7 +144,7 @@ func protectedFrom(msgs []chat.Message) int {
 				break
 			}
 		}
-		if steps == keepRecentSteps {
+		if steps == tuning.KeepRecentSteps {
 			return i
 		}
 	}
@@ -167,7 +186,7 @@ func shortenInput(input json.RawMessage) json.RawMessage {
 	changed := false
 	for k, v := range fields {
 		var s string
-		if json.Unmarshal(v, &s) != nil || len(s) <= maxInputString {
+		if json.Unmarshal(v, &s) != nil || len(s) <= tuning.MaxInputString {
 			continue
 		}
 		note, _ := json.Marshal(trimmedString(len(s)))

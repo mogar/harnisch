@@ -13,6 +13,7 @@ import (
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/termsafe"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
 // Compaction. When trimming old tool output (see trim) can't keep a request well within the context
@@ -20,14 +21,10 @@ import (
 // latest messages are kept as they were. The summary is recorded as a marker message (chat.Compaction)
 // appended to the history, so the stored session stays append-only and a resumed session picks up the
 // compacted view. The model then sees the summary, followed by the messages from the marker's KeepFrom.
+// The settings are in package tuning.
 
 const (
-	keepRecentPct   = 20 // a compaction keeps the latest messages, up to this share of the window
-	compactWorthPct = 25 // an automatic compaction runs only if it would summarize at least this share
-	summaryInputPct = 80 // the transcript sent to be summarized may fill this share of the window
-	summaryShareMax = 10 // the summary is asked to stay under this share of the window...
-	summaryWordsMax = 3000
-	latestTextMax   = 8 * 1024 // the user's latest message is carried over in full up to this size
+	latestTextMax = 8 * 1024 // the user's latest message is carried over in full up to this size
 	// unknownWindow is the window, in tokens, assumed for sizing a compaction when the model's isn't known.
 	unknownWindow = 32 * 1024
 )
@@ -112,18 +109,18 @@ func (a *Agent) windowTokens() int {
 func (a *Agent) tokenBytes(tokens int) int {
 	rate := a.meter.bytesPerToken
 	if rate == 0 {
-		rate = defaultBytesPerToken
+		rate = tuning.DefaultBytesPerToken
 	}
 	return int(float64(tokens) * rate)
 }
 
 // planCompaction picks where a compaction would start keeping messages: as far back as fits within
-// keepRecentPct of the window, but at least the latest step, and always at a message a conversation can
+// tuning.KeepRecentPct of the window, but at least the latest step, and always at a message a conversation can
 // continue from (an assistant message, or a user message with text). It returns that index and the size
 // in bytes of what would be summarized.
 func (a *Agent) planCompaction() (keepFrom, oldBytes int, err error) {
 	from := a.liveFrom()
-	budget := a.tokenBytes(a.windowTokens() * keepRecentPct / 100)
+	budget := a.tokenBytes(a.windowTokens() * tuning.KeepRecentPct / 100)
 	keepFrom = -1
 	kept := 0
 	for i := len(a.Messages) - 1; i >= from; i-- {
@@ -185,9 +182,25 @@ func (a *Agent) Compact(ctx context.Context, focus string, out io.Writer) error 
 }
 
 // makeRoom keeps the next request well within the context window: it trims old tool output, and if that
-// isn't enough, summarizes the earlier conversation. A request that still doesn't fit is caught by the
-// check before sending. The only error is ctx's.
+// isn't enough, summarizes the earlier conversation. If the model has been re-running calls whose output
+// was trimmed, it summarizes straight away, since trimming more would only be undone again. A request
+// that still doesn't fit is caught by the check before sending. The only error is ctx's.
 func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.ToolSpec) error {
+	limit := a.Provider.Capabilities().MaxInputTokens
+	if limit > 0 && tuning.TrimmedRepeatsToCompact > 0 && a.wouldFill(specs, limit, tuning.TrimAt) {
+		if n := a.trimmedRepeats(); n >= tuning.TrimmedRepeatsToCompact {
+			if keepFrom, _, err := a.planCompaction(); err == nil {
+				fmt.Fprintf(out, "\n[context: %d tool call(s) were run again after their output was removed; summarizing instead of removing more]\n", n)
+				if err := a.summarize(ctx, out, keepFrom, ""); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					fmt.Fprintf(out, "[context: could not summarize the conversation: %s]\n", termsafe.Text(err.Error()))
+				}
+			}
+		}
+	}
+
 	start := currentTurnStart(a.window())
 	if ids := a.trim(start, specs); len(ids) > 0 {
 		fmt.Fprintf(out, "\n[context: removed the output of %d earlier tool call(s) to make room]\n", len(ids))
@@ -195,16 +208,11 @@ func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.To
 			a.ForgetOutputs(ids)
 		}
 	}
-	limit := a.Provider.Capabilities().MaxInputTokens
-	if limit <= 0 {
-		return nil
-	}
-	size := requestBytes(a.System, specs, a.requestMessages(start))
-	if a.meter.estimate(size)*100 < limit*trimAt {
+	if limit <= 0 || !a.wouldFill(specs, limit, tuning.TrimAt) {
 		return nil
 	}
 	keepFrom, oldBytes, err := a.planCompaction()
-	if err != nil || oldBytes*100 < a.tokenBytes(limit)*compactWorthPct {
+	if err != nil || oldBytes*100 < a.tokenBytes(limit)*tuning.CompactWorthPct {
 		return nil // too little to summarize to be worth a call
 	}
 	if err := a.summarize(ctx, out, keepFrom, ""); err != nil {
@@ -214,6 +222,12 @@ func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.To
 		fmt.Fprintf(out, "[context: could not summarize the conversation: %s]\n", termsafe.Text(err.Error()))
 	}
 	return nil
+}
+
+// wouldFill reports whether the next request would fill pct percent of a window of limit tokens.
+func (a *Agent) wouldFill(specs []provider.ToolSpec, limit, pct int) bool {
+	size := requestBytes(a.System, specs, a.requestMessages(currentTurnStart(a.window())))
+	return a.meter.estimate(size)*100 >= limit*pct
 }
 
 // compactToRetry compacts after a request didn't fit, so it can be sent again. It reports whether it
@@ -257,12 +271,12 @@ func (a *Agent) summarize(ctx context.Context, out io.Writer, keepFrom int, focu
 	}
 
 	window := a.windowTokens()
-	words := min(window*summaryShareMax/100*3/4, summaryWordsMax)
+	words := min(window*tuning.SummaryShareMax/100*3/4, tuning.SummaryWordsMax)
 	instructions := fmt.Sprintf(summaryInstructions, words)
 	if focus != "" {
 		instructions += "\n\nThe user asked the summary to pay particular attention to: " + focus
 	}
-	budget := a.tokenBytes(window*summaryInputPct/100) - len(summarySystem) - len(instructions)
+	budget := a.tokenBytes(window*tuning.SummaryInputPct/100) - len(summarySystem) - len(instructions)
 	prompt := "<transcript>\n" + transcript(prev.Summary, old, budget) + "</transcript>\n\n" + instructions
 	req := provider.Request{
 		System:   summarySystem,
@@ -284,6 +298,8 @@ func (a *Agent) summarize(ctx context.Context, out io.Writer, keepFrom int, focu
 		Model:    a.Provider.Model(),
 		Blocks:   []chat.Block{chat.Compaction{Summary: summary, KeepFrom: keepFrom}},
 	})
+	// Trimming starts afresh: re-runs from before are summarized, or kept, and no longer count.
+	a.trimmedAt = nil
 	// What the summarized calls showed is no longer in view.
 	var ids []string
 	for _, m := range old {

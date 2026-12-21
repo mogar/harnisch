@@ -72,6 +72,9 @@ type Agent struct {
 	pendingUsage []UsageRecord   // usage not yet recorded
 	meter        contextMeter    // estimates the size of requests
 	trimmed      map[string]bool // IDs of tool calls whose output is left out of requests
+	// trimmedAt maps each trimmed call's tool and input (callKey) to len(Messages) when it was trimmed,
+	// so a later call with the same key is known to re-run it (see trimmedRepeats).
+	trimmedAt map[string]int
 }
 
 // Resume continues a stored session. Its messages are already recorded.
@@ -88,6 +91,7 @@ func (a *Agent) Reset() {
 	a.saved = 0
 	a.pendingUsage = nil
 	a.trimmed = nil
+	a.trimmedAt = nil
 }
 
 // flush records everything since the last successful flush. It runs even when ctx was cancelled,

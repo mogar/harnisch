@@ -10,24 +10,21 @@ import (
 	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/tuning"
 )
 
-// MaxResultBytes is the maximum number of bytes that a tool can return in its result.
-// This is to prevent tools from returning excessively large results that could overwhelm the system (or bill).
-const MaxResultBytes = 32 * 1024 // 32 KB
-
-// minResultBytes is the least ResultLimit allows, so a small window still leaves tools usable.
-const minResultBytes = 4 * 1024
+// MaxResultBytes is the most bytes a tool can return in its result, whatever the window (see
+// tuning.MaxResultBytes).
+const MaxResultBytes = tuning.MaxResultBytes
 
 // ResultLimit is the most bytes a tool result should hold for a model whose requests may hold
-// maxInputTokens tokens: about a tenth of the window, between minResultBytes and MaxResultBytes. One
-// result then can't crowd out the conversation. 0 (unknown) gives MaxResultBytes.
+// maxInputTokens tokens: 1/tuning.ResultShare of the window, between tuning.MinResultBytes and
+// MaxResultBytes. One result then can't crowd out the conversation. 0 (unknown) gives MaxResultBytes.
 func ResultLimit(maxInputTokens int) int {
 	if maxInputTokens <= 0 {
 		return MaxResultBytes
 	}
-	const bytesPerToken = 4 // about right for code; the limit needn't be exact
-	return min(max(maxInputTokens/10*bytesPerToken, minResultBytes), MaxResultBytes)
+	return min(max(maxInputTokens/tuning.ResultShare*tuning.ResultBytesPerToken, tuning.MinResultBytes), MaxResultBytes)
 }
 
 // Tool runs in two phases so permission checks see exactly what will execute. Prepare parses and
