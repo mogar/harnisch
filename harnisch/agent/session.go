@@ -10,6 +10,7 @@ import (
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/store"
+	"github.com/mogar/harnisch/internal/termsafe"
 )
 
 // sessionRecorder connects the agent to the store: it saves messages and writes the audit log. The
@@ -156,14 +157,14 @@ func printAudit(ctx context.Context, st *store.Store, root string, limit int) er
 		json.Unmarshal(e.Accesses, &acc)
 		parts := make([]string, len(acc))
 		for i, a := range acc {
-			parts[i] = strings.TrimSpace(a.Op + " " + a.Path)
+			parts[i] = strings.TrimSpace(a.Op + " " + termsafe.Strict(a.Path))
 			if a.Detail != "" {
 				parts[i] += fmt.Sprintf(" %q", a.Detail)
 			}
 		}
-		line := fmt.Sprintf("%s  %s  %s  %-13s %s (%s)", when, session, verdict, e.Basis, e.Tool, strings.Join(parts, ", "))
+		line := fmt.Sprintf("%s  %s  %s  %-13s %s (%s)", when, session, verdict, e.Basis, termsafe.Strict(e.Tool), strings.Join(parts, ", "))
 		if e.Reason != "" {
-			line += ": " + e.Reason
+			line += ": " + termsafe.Strict(e.Reason)
 		}
 		fmt.Println(line)
 	}

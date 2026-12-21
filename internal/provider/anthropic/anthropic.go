@@ -289,8 +289,10 @@ func stopReason(r sdk.BetaStopReason) provider.StopReason {
 		return provider.StopEndTurn
 	case sdk.BetaStopReasonToolUse:
 		return provider.StopToolUse
-	case sdk.BetaStopReasonMaxTokens, sdk.BetaStopReasonModelContextWindowExceeded:
+	case sdk.BetaStopReasonMaxTokens:
 		return provider.StopMaxTokens
+	case sdk.BetaStopReasonModelContextWindowExceeded:
+		return provider.StopContextWindow
 	case sdk.BetaStopReasonRefusal:
 		return provider.StopRefusal
 	default:

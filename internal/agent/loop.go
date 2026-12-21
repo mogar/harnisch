@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/termsafe"
 	"github.com/mogar/harnisch/internal/tool"
 )
 
@@ -71,6 +73,15 @@ func (a *Agent) Resume(msgs []chat.Message) {
 	a.saved = len(msgs)
 }
 
+// Reset starts a new conversation: the next message is the first of a new session. Messages not yet
+// recorded are dropped.
+func (a *Agent) Reset() {
+	a.Messages = nil
+	a.Usage = provider.Usage{}
+	a.saved = 0
+	a.pendingUsage = nil
+}
+
 // flush records everything since the last successful flush. It runs even when ctx was cancelled,
 // since an interrupted turn is still part of the history.
 func (a *Agent) flush(ctx context.Context) error {
@@ -111,7 +122,11 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 			a.Messages = append(a.Messages, assistant)
 		}
 		if err != nil {
-			a.settleOrphans(assistant, "interrupted by user")
+			reason := "the response failed before this tool call could run"
+			if ctx.Err() != nil {
+				reason = "interrupted by user"
+			}
+			a.settleOrphans(assistant, reason)
 			return err
 		}
 		switch stop.reason {
@@ -125,6 +140,9 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 			// The final block may be cut off; a tool call's input could be incomplete, so don't run it.
 			a.settleOrphans(assistant, "the response hit the output token limit; this tool call may be incomplete and was not run")
 			return errors.New("response truncated: hit the output token limit")
+		case provider.StopContextWindow:
+			a.settleOrphans(assistant, "the response filled the context window; this tool call may be incomplete and was not run")
+			return provider.ErrContextWindow
 		}
 
 		calls := assistant.ToolUses()
@@ -208,7 +226,9 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 		switch ev.Kind {
 		case provider.EventTextDelta:
 			shown.WriteString(ev.Text)
-			fmt.Fprint(out, ev.Text) // stream to user on arrival
+			// Stream to the user on arrival. The model's text can echo anything it read, including
+			// terminal escape sequences, so it is escaped for display (the history keeps it as sent).
+			fmt.Fprint(out, termsafe.Text(ev.Text))
 		case provider.EventThinkingDelta:
 			// not displayed yet
 		case provider.EventBlock:
@@ -226,6 +246,8 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 			}
 		case provider.EventError:
 			err = ev.Err
+		case provider.EventWarning:
+			fmt.Fprintf(out, "\n[warning: %s]\n", termsafe.Text(ev.Text))
 		}
 	}
 
@@ -246,7 +268,7 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 // returned block; a non-nil error means the turn should stop (the permission prompt was interrupted,
 // or the decision couldn't be written to the audit log).
 func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (chat.Block, error) {
-	fmt.Fprintf(out, "\n[tool call: %s %s]\n", call.Name, compact(call.Input))
+	fmt.Fprintf(out, "\n[tool call: %s %s]\n", termsafe.Strict(call.Name), termsafe.Strict(compact(call.Input)))
 
 	t, ok := a.Tools.Get(call.Name)
 	if !ok {
@@ -272,7 +294,7 @@ func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (
 		}
 	}
 	if verdict.Warning != "" {
-		fmt.Fprintf(out, "[warning: %s]\n", verdict.Warning)
+		fmt.Fprintf(out, "[warning: %s]\n", termsafe.Text(verdict.Warning))
 	}
 	if authErr != nil {
 		return errorResult(call, "cancelled while awaiting permission"), authErr
@@ -334,10 +356,12 @@ func compact(raw json.RawMessage) string {
 		return string(raw)
 	}
 	s := buf.String()
-	// TODO: better length handling here?
 	if len(s) > 120 {
-		return s[:120] + "..."
+		cut := 120
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut] + "..."
 	}
 	return s
-
 }

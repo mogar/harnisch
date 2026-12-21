@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/mogar/harnisch/internal/chat"
 )
@@ -43,10 +44,11 @@ type EventKind int
 const (
 	EventTextDelta EventKind = iota
 	EventThinkingDelta
-	EventBlock // a complete content block of the final message
-	EventUsage // token accounting
-	EventDone  // inference is complete; Stop says why
-	EventError // an error occurred
+	EventBlock   // a complete content block of the final message
+	EventUsage   // token accounting
+	EventDone    // inference is complete; Stop says why
+	EventError   // an error occurred
+	EventWarning // something the user should know that doesn't stop the response (Text)
 )
 
 // StopReason says why the model stopped generating.
@@ -56,9 +58,15 @@ const (
 	StopEndTurn   StopReason = "end_turn"   // finished normally
 	StopToolUse   StopReason = "tool_use"   // wants tool results
 	StopMaxTokens StopReason = "max_tokens" // cut off by the output limit; the last block may be incomplete
-	StopRefusal   StopReason = "refusal"    // declined; the provider emits no blocks
-	StopOther     StopReason = "other"      // anything else the provider reports
+	// StopContextWindow: the conversation filled the model's context window. As with StopMaxTokens the last
+	// block may be incomplete, and the next request will fail the same way unless the history shrinks.
+	StopContextWindow StopReason = "context_window"
+	StopRefusal       StopReason = "refusal" // declined; the provider emits no blocks
+	StopOther         StopReason = "other"   // anything else the provider reports
 )
+
+// ErrContextWindow reports that the conversation no longer fits in the model's context window.
+var ErrContextWindow = errors.New("the conversation no longer fits in the model's context window")
 
 // Usage is broken out by category, since they are billed at different rates
 type Usage struct {
@@ -70,7 +78,7 @@ type Usage struct {
 
 type Event struct {
 	Kind  EventKind
-	Text  string     // EventTextDelta, EventThinkingDelta; EventDone: optional detail (e.g. refusal reason)
+	Text  string     // EventTextDelta, EventThinkingDelta, EventWarning; EventDone: optional detail (e.g. refusal reason)
 	Block chat.Block // EventBlock
 	Usage *Usage     // EventUsage
 	Stop  StopReason // EventDone

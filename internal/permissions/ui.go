@@ -7,9 +7,9 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"unicode"
 
 	"github.com/mogar/harnisch/internal/lineedit"
+	"github.com/mogar/harnisch/internal/termsafe"
 )
 
 // ErrInterrupted is returned by TerminalPrompter when the user presses Ctrl-C at the prompt. It wraps
@@ -27,7 +27,7 @@ type LineReader interface {
 type TerminalPrompter struct {
 	in  LineReader
 	out io.Writer
-	ws  Workspace // optional; flags accesses outside the workspace
+	ws  Workspace // optional; flags accesses outside the workspace, protected paths and secrets
 
 	mu sync.Mutex
 }
@@ -80,14 +80,14 @@ func (p *TerminalPrompter) render(pr Prompt) {
 		fmt.Fprintln(p.out, "  (the tool did not say what it will access)")
 	}
 	for _, a := range pr.Accesses {
-		line := fmt.Sprintf("  %-7s %s", a.Op, printable(a.Path))
-		if a.Path != "" && p.ws != nil && !p.ws.Contains(a.Path) {
-			line += "  (outside workspace)"
+		line := fmt.Sprintf("  %-7s %s", a.Op, termsafe.Strict(a.Path))
+		if note := Note(p.ws, a); note != "" {
+			line += "  (" + note + ")"
 		}
 		fmt.Fprintln(p.out, strings.TrimRight(line, " "))
 		if a.Detail != "" {
 			for _, l := range strings.Split(a.Detail, "\n") {
-				fmt.Fprintln(p.out, "    | "+printable(l))
+				fmt.Fprintln(p.out, "    | "+termsafe.Strict(l))
 			}
 		}
 	}
@@ -137,27 +137,4 @@ func optionKeys(options []Choice) string {
 		keys[i] = key[c]
 	}
 	return strings.Join(keys, ", ")
-}
-
-// printable escapes characters that could make text shown in a prompt differ from what will run:
-// control characters (carriage returns, terminal escape sequences) and invisible formatting characters
-// (zero-width spaces, bidirectional overrides). The text comes from the model, so it can't be trusted
-// to display honestly.
-func printable(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r == '\t':
-			b.WriteRune(r)
-		case r == unicode.ReplacementChar:
-			b.WriteString(`\ufffd`)
-		case r < 0x80 && unicode.IsControl(r):
-			fmt.Fprintf(&b, `\x%02x`, r)
-		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r):
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }

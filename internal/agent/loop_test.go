@@ -671,3 +671,78 @@ func TestAuditRecordsInterruptedPrompt(t *testing.T) {
 		t.Errorf("records = %+v", aud.records)
 	}
 }
+
+func TestOutputIsEscapedForTheTerminal(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventTextDelta, Text: "hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"},
+		{Kind: provider.EventWarning, Text: "careful\x1b[2J"},
+		{Kind: provider.EventBlock, Block: chat.Text{Text: "hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"}},
+		{Kind: provider.EventDone, Stop: provider.StopEndTurn},
+	})
+	var out bytes.Buffer
+	if err := a.Turn(context.Background(), "hi", &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(out.String(), 0x1b) || strings.ContainsRune(out.String(), 0x07) {
+		t.Errorf("raw escape sequence reached the terminal: %q", out.String())
+	}
+	if !strings.Contains(out.String(), `\x1b]52`) || !strings.Contains(out.String(), "[warning: careful") {
+		t.Errorf("output = %q", out.String())
+	}
+	// The history keeps exactly what the model sent.
+	if got := a.Messages[1].TextContent(); !strings.Contains(got, "\x1b]52") {
+		t.Errorf("history was altered: %q", got)
+	}
+}
+
+func TestContextWindowStopsTurn(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "create_file", Input: json.RawMessage(`{"path":"x.txt"`)}},
+		{Kind: provider.EventDone, Stop: provider.StopContextWindow},
+	})
+	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	if !errors.Is(err, provider.ErrContextWindow) {
+		t.Fatalf("err = %v", err)
+	}
+	if res := toolResults(t, a, 2); len(res) != 1 || !res[0].IsError || !strings.Contains(res[0].Content, "context window") {
+		t.Errorf("tool results = %#v", res)
+	}
+}
+
+func TestStreamErrorOrphanReason(t *testing.T) {
+	a := scriptedAgent(t, []provider.Event{
+		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "read_file", Input: json.RawMessage(`{"path":"x"}`)}},
+		{Kind: provider.EventError, Err: errors.New("connection reset")},
+	})
+	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err == nil {
+		t.Fatal("want error")
+	}
+	res := toolResults(t, a, 2)
+	if len(res) != 1 || strings.Contains(res[0].Content, "interrupted by user") {
+		t.Errorf("tool results = %#v", res)
+	}
+}
+
+func TestResetStartsOver(t *testing.T) {
+	rec := &memRecorder{}
+	a := scriptedAgent(t,
+		[]provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "one"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}},
+		[]provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "two"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}},
+	)
+	a.Recorder = rec
+	if err := a.Turn(context.Background(), "first", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	a.Reset()
+	next := &memRecorder{} // main points the recorder at a new session, which starts at message 0
+	a.Recorder = next
+	if err := a.Turn(context.Background(), "second", &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Messages) != 2 || a.Messages[0].TextContent() != "second" {
+		t.Errorf("messages after reset = %#v", a.Messages)
+	}
+	if len(rec.msgs) != 2 || len(next.msgs) != 2 {
+		t.Errorf("recorded %d then %d messages, want 2 and 2", len(rec.msgs), len(next.msgs))
+	}
+}

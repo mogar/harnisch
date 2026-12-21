@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/permissions"
 )
@@ -20,8 +21,9 @@ import (
 // Root is the workspace directory. Tools use it to resolve paths; it does not restrict them. Whether a
 // path inside or outside the workspace may be accessed is decided by the permissions engine.
 //
-// Root also records which files the model has read this session, so edits can refuse to touch a file the
-// model hasn't seen or that changed after it was read. Use one Root per session.
+// Root also records which files (and which lines of them) the model has read this session, so edits can
+// refuse to touch lines the model hasn't seen or a file that changed after it was read. Use one Root per
+// session.
 type Root struct {
 	dir  string
 	seen seenFiles
@@ -37,7 +39,7 @@ func NewRoot(dir string) (*Root, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve symlinks in root directory: %w", err)
 	}
-	return &Root{dir: realDir, seen: seenFiles{hashes: make(map[string][sha256.Size]byte)}}, nil
+	return &Root{dir: realDir, seen: seenFiles{files: make(map[string]*seenFile)}}, nil
 }
 
 func (r *Root) Dir() string {
@@ -92,17 +94,58 @@ func resolveSymlinks(path string) (string, error) {
 	}
 }
 
-// seenFiles maps a resolved path to the hash of its contents as the model last saw them.
-type seenFiles struct {
-	mu     sync.Mutex
-	hashes map[string][sha256.Size]byte
+// lineRange is a span of 1-based line numbers, both ends included.
+type lineRange struct{ from, to int }
+
+// seenFile is what the model has seen of a file: the hash of the contents it read, and which lines
+// of those contents were shown to it.
+type seenFile struct {
+	hash  [sha256.Size]byte
+	lines []lineRange // sorted; neither overlapping nor adjacent
 }
 
-// markSeen records that the model has seen path with the given contents.
-func (r *Root) markSeen(path string, data []byte) {
+// seenFiles maps a resolved path to what the model has seen of it.
+type seenFiles struct {
+	mu    sync.Mutex
+	files map[string]*seenFile
+}
+
+// markSeen records that the model was shown lines from-to of path, whose contents are data. Lines
+// it saw of a different version of the file are forgotten. from > to records only the contents.
+func (r *Root) markSeen(path string, data []byte, from, to int) {
 	r.seen.mu.Lock()
 	defer r.seen.mu.Unlock()
-	r.seen.hashes[path] = sha256.Sum256(data)
+	h := sha256.Sum256(data)
+	f := r.seen.files[path]
+	if f == nil || f.hash != h {
+		f = &seenFile{hash: h}
+		r.seen.files[path] = f
+	}
+	f.lines = addRange(f.lines, from, to)
+}
+
+// setSeen replaces what the model has seen of path.
+func (r *Root) setSeen(path string, data []byte, lines []lineRange) {
+	r.seen.mu.Lock()
+	defer r.seen.mu.Unlock()
+	r.seen.files[path] = &seenFile{hash: sha256.Sum256(data), lines: lines}
+}
+
+// seenLines returns the lines of path the model has seen.
+func (r *Root) seenLines(path string) []lineRange {
+	r.seen.mu.Lock()
+	defer r.seen.mu.Unlock()
+	if f := r.seen.files[path]; f != nil {
+		return append([]lineRange(nil), f.lines...)
+	}
+	return nil
+}
+
+// ForgetSeen forgets every file the model has read, e.g. when a new conversation starts.
+func (r *Root) ForgetSeen() {
+	r.seen.mu.Lock()
+	defer r.seen.mu.Unlock()
+	r.seen.files = make(map[string]*seenFile)
 }
 
 // checkFresh returns an error unless the model has read path this session and its current contents are
@@ -110,23 +153,127 @@ func (r *Root) markSeen(path string, data []byte) {
 func (r *Root) checkFresh(path string, current []byte) error {
 	r.seen.mu.Lock()
 	defer r.seen.mu.Unlock()
-	h, ok := r.seen.hashes[path]
-	if !ok {
+	f := r.seen.files[path]
+	if f == nil {
 		return fmt.Errorf("%s has not been read this session; call read_file on it before modifying it", path)
 	}
-	if h != sha256.Sum256(current) {
+	if f.hash != sha256.Sum256(current) {
 		return fmt.Errorf("%s changed since it was last read; call read_file again before modifying it", path)
 	}
 	return nil
 }
 
-// numberLines prefixes each line with its 1-based line number.
-func numberLines(text string) string {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		lines[i] = fmt.Sprintf("%d: %s", i+1, line)
+// checkSeen returns an error unless the model has been shown every line from-to of path. A large file
+// is read in parts, and an edit must not touch lines the model never saw.
+func (r *Root) checkSeen(path string, from, to int) error {
+	if from > to {
+		return nil
 	}
-	return strings.Join(lines, "\n")
+	for _, l := range r.seenLines(path) {
+		if l.from <= from && to <= l.to {
+			return nil
+		}
+	}
+	return fmt.Errorf("lines %d-%d of %s have not all been read; call read_file with offset=%d and limit=%d before modifying them",
+		from, to, path, from, to-from+1)
+}
+
+// addRange adds from-to to a sorted list of ranges, merging it with ranges it overlaps or touches.
+func addRange(ranges []lineRange, from, to int) []lineRange {
+	if from > to {
+		return ranges
+	}
+	n := lineRange{from, to}
+	out := make([]lineRange, 0, len(ranges)+1)
+	for _, r := range ranges {
+		if r.to+1 < n.from || n.to+1 < r.from {
+			out = append(out, r) // disjoint
+			continue
+		}
+		n.from, n.to = min(n.from, r.from), max(n.to, r.to)
+	}
+	out = append(out, n)
+	sort.Slice(out, func(i, j int) bool { return out[i].from < out[j].from })
+	return out
+}
+
+// editSpan is one replacement made by an edit: it covered lines from-to of the old contents and
+// changed the file's line count by delta.
+type editSpan struct{ from, to, delta int }
+
+// shiftSeen maps seen line ranges of a file's old contents onto its contents after edits. Every span
+// lies within a seen range (edits are only made to seen lines), so a range moves by the deltas of
+// the spans before it and grows or shrinks by the deltas of the spans inside it.
+func shiftSeen(ranges []lineRange, spans []editSpan) []lineRange {
+	var out []lineRange
+	for _, r := range ranges {
+		from, to := r.from, r.to
+		for _, s := range spans {
+			if s.to < r.from {
+				from += s.delta
+			}
+			if s.from <= r.to {
+				to += s.delta
+			}
+		}
+		out = addRange(out, from, to)
+	}
+	return out
+}
+
+// splitLines splits text into lines. A final newline ends the last line rather than starting another.
+func splitLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+}
+
+// readBudget is the most a file tool returns, leaving room for its notes within MaxResultBytes.
+const readBudget = MaxResultBytes - 512
+
+// render numbers lines of text starting at line from, up to limit lines (0: no limit), stopping
+// before the result would exceed readBudget. It returns the result and the lines shown, from-to;
+// to < from if no whole line could be shown. When the result isn't the whole file it says which lines
+// it holds and how to read on.
+func render(text string, from, limit int) (out string, shownFrom, shownTo int) {
+	lines := splitLines(text)
+	n := len(lines)
+	if n == 0 {
+		return "(empty file)", 1, 0
+	}
+	end := n
+	if limit > 0 && from+limit-1 < n {
+		end = from + limit - 1
+	}
+	var b strings.Builder
+	last := from - 1
+	for i := from; i <= end; i++ {
+		line := fmt.Sprintf("%d: %s\n", i, lines[i-1])
+		if b.Len()+len(line) > readBudget {
+			if i == from {
+				// A single line longer than the budget (e.g. minified code): show its start only.
+				cut := readBudget
+				for cut > 0 && !utf8.RuneStart(line[cut]) {
+					cut--
+				}
+				return fmt.Sprintf("%s\n\n[line %d is %d bytes and only its start is shown; it can't be edited with "+
+					"find_replace_in_file or overwritten with create_file]", line[:cut], i, len(lines[i-1])), from, from - 1
+			}
+			break
+		}
+		b.WriteString(line)
+		last = i
+	}
+	out = strings.TrimSuffix(b.String(), "\n")
+	if from > 1 || last < n {
+		out += fmt.Sprintf("\n\n[showing lines %d-%d of %d", from, last, n)
+		if last < n {
+			out += fmt.Sprintf("; call read_file with offset=%d to read on", last+1)
+		}
+		out += "]"
+	}
+	return out, from, last
 }
 
 // Read File Tool
@@ -138,7 +285,9 @@ func (ReadFile) Name() string {
 }
 
 func (ReadFile) Description() string {
-	return "Read the contents of a text file within the workspace. Returns the file with 1-based line numbers prefixed."
+	return "Read a text file. Returns its lines prefixed with 1-based line numbers. A large file is returned in " +
+		"parts: the result then says which lines it shows and the offset to read on from. Only lines that have " +
+		"been read can be edited."
 }
 
 func (ReadFile) Schema() json.RawMessage {
@@ -148,6 +297,14 @@ func (ReadFile) Schema() json.RawMessage {
 			"path": {
 				"type": "string",
 				"description": "The path to the file to read, relative to the workspace root."
+			},
+			"offset": {
+				"type": "integer",
+				"description": "The 1-based line number to start reading at. Defaults to 1."
+			},
+			"limit": {
+				"type": "integer",
+				"description": "The most lines to return. Defaults to as many as fit."
 			}
 		},
 		"required": ["path"]
@@ -156,11 +313,17 @@ func (ReadFile) Schema() json.RawMessage {
 
 func (rf ReadFile) Prepare(input json.RawMessage) (Call, error) {
 	var params struct {
-		Path string `json:"path"`
+		Path   string `json:"path"`
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(input, &params); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal input: %w", err)
 	}
+	if params.Offset < 0 || params.Limit < 0 {
+		return nil, errors.New("offset and limit must not be negative")
+	}
+	from := max(params.Offset, 1)
 	resolvedPath, err := rf.Root.ResolvePath(params.Path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve path: %w", err)
@@ -170,8 +333,12 @@ func (rf ReadFile) Prepare(input json.RawMessage) (Call, error) {
 		if err != nil {
 			return "", fmt.Errorf("failed to read file: %w", err)
 		}
-		rf.Root.markSeen(resolvedPath, data)
-		return Truncate(numberLines(string(data))), nil
+		if n := len(splitLines(string(data))); from > max(n, 1) {
+			return "", fmt.Errorf("offset %d is past the end of the file, which has %d lines", from, n)
+		}
+		out, shownFrom, shownTo := render(string(data), from, params.Limit)
+		rf.Root.markSeen(resolvedPath, data, shownFrom, shownTo)
+		return out, nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
 }
 
@@ -251,8 +418,9 @@ func (FindReplaceInFile) Description() string {
 	return "Replace an exact snippet of text in a file within the workspace. The file must have been read with " +
 		"read_file first. old_text must match the file exactly, including whitespace and indentation (do not " +
 		"include the line-number prefixes from read_file), and must occur exactly once unless replace_all is " +
-		"true. Include enough surrounding lines to make the match unique. Returns the new contents of the file " +
-		"with 1-based line numbers prefixed."
+		"true. Include enough surrounding lines to make the match unique. Only lines that have been read can be " +
+		"changed. Returns the new contents of the file with 1-based line numbers prefixed (for a large file, the " +
+		"part from just before the first change)."
 }
 
 func (FindReplaceInFile) Schema() json.RawMessage {
@@ -308,36 +476,59 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 		if err := fr.Root.checkFresh(resolvedPath, data); err != nil {
 			return "", err
 		}
-		newData, err := replaceText(string(data), params.OldText, params.NewText, params.ReplaceAll)
+		newData, spans, err := replaceText(string(data), params.OldText, params.NewText, params.ReplaceAll)
 		if err != nil {
 			return "", err
 		}
-		if err := writePreservingMode(resolvedPath, []byte(newData)); err != nil {
+		for _, sp := range spans {
+			if err := fr.Root.checkSeen(resolvedPath, sp.from, sp.to); err != nil {
+				return "", fmt.Errorf("no changes were made: %w", err)
+			}
+		}
+		if err := writeAtomic(resolvedPath, []byte(newData)); err != nil {
 			return "", fmt.Errorf("failed to write file: %w", err)
 		}
-		fr.Root.markSeen(resolvedPath, []byte(newData))
-		return Truncate(numberLines(newData)), nil
+		// Unchanged lines the model saw before are still known to it, at their new positions.
+		seen := shiftSeen(fr.Root.seenLines(resolvedPath), spans)
+		out, shownFrom, shownTo := render(newData, 1, 0)
+		if shownTo < len(splitLines(newData)) {
+			out, shownFrom, shownTo = render(newData, max(1, spans[0].from-20), 0)
+		}
+		fr.Root.setSeen(resolvedPath, []byte(newData), addRange(seen, shownFrom, shownTo))
+		return out, nil
 	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
 }
 
 // replaceText replaces oldText in content. Unless replaceAll is set, oldText must occur exactly once.
 // It never guesses: a missing or ambiguous match is an error that tells the model how to correct it.
-func replaceText(content, oldText, newText string, replaceAll bool) (string, error) {
+// It also returns the lines each replacement covered.
+func replaceText(content, oldText, newText string, replaceAll bool) (string, []editSpan, error) {
 	// Models emit "\n" line endings; adapt to a file that uses CRLF. This changes no meaning.
 	if strings.Contains(content, "\r\n") && !strings.Contains(oldText, "\r\n") {
 		oldText = strings.ReplaceAll(oldText, "\n", "\r\n")
 		newText = strings.ReplaceAll(newText, "\n", "\r\n")
 	}
 
-	switch n := strings.Count(content, oldText); {
+	lines := matchLines(content, oldText)
+	switch n := len(lines); {
 	case n == 0:
-		return "", fmt.Errorf("old_text was not found in the file; no changes were made. %s", nearMatch(content, oldText))
+		return "", nil, fmt.Errorf("old_text was not found in the file; no changes were made. %s", nearMatch(content, oldText))
 	case n > 1 && !replaceAll:
-		return "", fmt.Errorf("old_text occurs %d times (starting at lines %s); no changes were made. "+
+		return "", nil, fmt.Errorf("old_text occurs %d times (starting at lines %s); no changes were made. "+
 			"Include more surrounding context to make it unique, or set replace_all to true",
-			n, joinInts(matchLines(content, oldText)))
+			n, joinInts(lines))
 	}
-	return strings.ReplaceAll(content, oldText, newText), nil
+
+	oldNL, newNL := strings.Count(oldText, "\n"), strings.Count(newText, "\n")
+	extent := oldNL // how many lines after its first old_text reaches into
+	if strings.HasSuffix(oldText, "\n") {
+		extent-- // a final newline ends old_text's last line; the next line is untouched
+	}
+	spans := make([]editSpan, len(lines))
+	for i, l := range lines {
+		spans[i] = editSpan{from: l, to: l + extent, delta: newNL - oldNL}
+	}
+	return strings.ReplaceAll(content, oldText, newText), spans, nil
 }
 
 // nearMatch describes lines that match the first line of oldText once whitespace is ignored, quoting
@@ -371,17 +562,20 @@ func nearMatch(content, oldText string) string {
 		strings.Join(hints, "; ") + ". Copy the whitespace exactly."
 }
 
-// matchLines returns the 1-based line numbers where non-overlapping occurrences of sub begin.
+// matchLines returns the 1-based line numbers where non-overlapping occurrences of sub begin: the
+// occurrences strings.ReplaceAll replaces.
 func matchLines(content, sub string) []int {
 	var lines []int
-	offset := 0
+	offset, line := 0, 1
 	for {
 		i := strings.Index(content[offset:], sub)
 		if i < 0 {
 			return lines
 		}
 		pos := offset + i
-		lines = append(lines, strings.Count(content[:pos], "\n")+1)
+		line += strings.Count(content[offset:pos], "\n")
+		lines = append(lines, line)
+		line += strings.Count(sub, "\n")
 		offset = pos + len(sub)
 	}
 }
@@ -394,16 +588,62 @@ func joinInts(ns []int) string {
 	return strings.Join(parts, ", ")
 }
 
-// writePreservingMode overwrites an existing file without changing its permission bits.
-func writePreservingMode(path string, data []byte) error {
-	mode := os.FileMode(0644)
+// writeAtomic replaces path's contents with data, keeping an existing file's permission bits. The data
+// goes to a temporary file in the same directory that is then renamed over path, so a crash or a full
+// disk never leaves the file half-written.
+func writeAtomic(path string, data []byte) (err error) {
+	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	}
-	return os.WriteFile(path, data, mode)
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".harnisch-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Chmod(mode); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	// Make the rename itself durable. Not every filesystem can sync a directory, so errors are ignored.
+	if d, derr := os.Open(dir); derr == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 // grep
+
+const (
+	maxGrepMatches   = 500     // stop searching after this many matching lines
+	maxGrepLineBytes = 300     // longer matching lines are shortened (e.g. minified code)
+	maxGrepFileBytes = 4 << 20 // larger files are skipped
+)
+
+// grepSkipDirs are dependency and cache directories skipped unless the search starts inside them.
+var grepSkipDirs = map[string]bool{"node_modules": true, "vendor": true, "__pycache__": true}
+
+// errEnoughMatches stops the walk once maxGrepMatches lines have matched.
+var errEnoughMatches = errors.New("enough matches")
 
 type Grep struct{ Root *Root }
 
@@ -412,7 +652,10 @@ func (Grep) Name() string {
 }
 
 func (Grep) Description() string {
-	return "Search for a pattern in files within the workspace. Returns matching lines with 1-based line numbers prefixed."
+	return "Search for a literal string in files. Returns matching lines as path:line: text, with 1-based line " +
+		"numbers. Searches the workspace by default. Skips hidden files and directories, files ignored by " +
+		".gitignore, dependency directories (node_modules, vendor, __pycache__), likely secrets, binary files and " +
+		"files over 4 MB, unless path names them directly. Stops after " + fmt.Sprint(maxGrepMatches) + " matches."
 }
 
 func (Grep) Schema() json.RawMessage {
@@ -421,11 +664,11 @@ func (Grep) Schema() json.RawMessage {
 		"properties": {
 			"pattern": {
 				"type": "string",
-				"description": "The pattern to search for."
+				"description": "The exact text to search for."
 			},
 			"path": {
 				"type": "string",
-				"description": "The path to the directory to search, relative to the workspace root."
+				"description": "The directory or file to search, relative to the workspace root. Defaults to the root."
 			}
 		},
 		"required": ["pattern"]
@@ -440,6 +683,9 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 	if err := json.Unmarshal(input, &params); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal input: %w", err)
 	}
+	if params.Pattern == "" {
+		return nil, errors.New("pattern must not be empty")
+	}
 	if params.Path == "" {
 		params.Path = "."
 	}
@@ -448,6 +694,14 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 		return nil, fmt.Errorf("failed to resolve path: %w", err)
 	}
 	return NewCall(func(ctx context.Context) (string, error) {
+		// Ignore files and secret names are judged relative to the workspace, or to the search's own
+		// starting point when it lies outside the workspace.
+		top := g.Root.Dir()
+		if !g.Root.Contains(resolvedPath) {
+			top = resolvedPath
+		}
+		ignore := newGitignore(top)
+
 		var matches []string
 		err := filepath.WalkDir(resolvedPath, func(path string, d os.DirEntry, err error) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -463,28 +717,44 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 				}
 				return nil
 			}
-			// Skip hidden files and directories (.git, .venv, ...), unless the search started there.
-			if path != resolvedPath && strings.HasPrefix(d.Name(), ".") {
-				if d.IsDir() {
-					return filepath.SkipDir
+			// What the search started at is searched whatever it is; beneath it, skip what a person
+			// searching a project would not want: hidden entries (.git, .venv, .env), dependencies,
+			// ignored files and likely secrets.
+			if path != resolvedPath {
+				name := d.Name()
+				rel, _ := filepath.Rel(top, path)
+				skip := strings.HasPrefix(name, ".") ||
+					(d.IsDir() && grepSkipDirs[name]) ||
+					ignore.ignored(path, d.IsDir()) ||
+					(!d.IsDir() && permissions.IsSecret(rel))
+				if skip {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
 				}
-				return nil
 			}
 			if d.IsDir() {
 				return nil
 			}
 			// WalkDir doesn't descend into symlinked directories, but reading a symlink follows it.
 			// Only search symlinks that resolve to regular files inside the workspace.
+			var info os.FileInfo
 			if d.Type()&os.ModeSymlink != 0 {
 				target, err := g.Root.ResolvePath(path)
 				if err != nil || !g.Root.Contains(target) {
 					return nil
 				}
-				if info, err := os.Stat(target); err != nil || !info.Mode().IsRegular() {
+				if info, err = os.Stat(target); err != nil || !info.Mode().IsRegular() {
 					return nil
 				}
 			} else if !d.Type().IsRegular() {
 				return nil // devices, sockets, pipes
+			} else if info, err = d.Info(); err != nil {
+				return nil
+			}
+			if info.Size() > maxGrepFileBytes && path != resolvedPath {
+				return nil
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -498,20 +768,40 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 			}
 			relPath, _ := filepath.Rel(g.Root.Dir(), path)
 			for i, line := range strings.Split(string(data), "\n") {
-				if strings.Contains(line, params.Pattern) {
-					matches = append(matches, fmt.Sprintf("%s:%d: %s", relPath, i+1, strings.TrimSuffix(line, "\r")))
+				if !strings.Contains(line, params.Pattern) {
+					continue
+				}
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", relPath, i+1, shorten(strings.TrimSuffix(line, "\r"))))
+				if len(matches) >= maxGrepMatches {
+					return errEnoughMatches
 				}
 			}
 			return nil
 		})
-		if err != nil {
+		var note string
+		switch {
+		case errors.Is(err, errEnoughMatches):
+			note = fmt.Sprintf("\n\n[stopped after %d matches; use a more specific pattern or path]", maxGrepMatches)
+		case err != nil:
 			return "", fmt.Errorf("failed to search files: %w", err)
 		}
 		if len(matches) == 0 {
 			return "(no matches found)", nil
 		}
-		return Truncate(strings.Join(matches, "\n")), nil
+		return Truncate(strings.Join(matches, "\n")) + note, nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
+}
+
+// shorten clips a matching line to maxGrepLineBytes, on a character boundary.
+func shorten(line string) string {
+	if len(line) <= maxGrepLineBytes {
+		return line
+	}
+	cut := maxGrepLineBytes
+	for cut > 0 && !utf8.RuneStart(line[cut]) {
+		cut--
+	}
+	return line[:cut] + " [...]"
 }
 
 // isBinary reports whether data looks like a binary file: a NUL byte in the first 8 KB, as git and grep
@@ -571,21 +861,26 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return "", fmt.Errorf("failed to create parent directories: %w", err)
 		}
-		// Overwriting is an edit, so it gets the same freshness check.
+		// Overwriting is an edit of every line, so the model must have seen the whole file as it is now.
 		existing, err := os.ReadFile(resolvedPath)
 		switch {
 		case err == nil:
 			if err := cf.Root.checkFresh(resolvedPath, existing); err != nil {
 				return "", fmt.Errorf("file already exists: %w", err)
 			}
+			if err := cf.Root.checkSeen(resolvedPath, 1, len(splitLines(string(existing)))); err != nil {
+				return "", fmt.Errorf("file already exists, and overwriting it replaces every line: %w", err)
+			}
 		case !errors.Is(err, fs.ErrNotExist):
 			return "", fmt.Errorf("failed to check existing file: %w", err)
 		}
-		if err := writePreservingMode(resolvedPath, []byte(params.Contents)); err != nil {
+		if err := writeAtomic(resolvedPath, []byte(params.Contents)); err != nil {
 			return "", fmt.Errorf("failed to write file: %w", err)
 		}
-		cf.Root.markSeen(resolvedPath, []byte(params.Contents))
+		// The model wrote every line, so it knows them all.
+		cf.Root.setSeen(resolvedPath, []byte(params.Contents), addRange(nil, 1, len(splitLines(params.Contents))))
 		// Format with line numbers for consistency with other file tools.
-		return Truncate(numberLines(params.Contents)), nil
+		out, _, _ := render(params.Contents, 1, 0)
+		return out, nil
 	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
 }

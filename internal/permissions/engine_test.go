@@ -19,6 +19,8 @@ func (d dirWorkspace) Contains(path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
+func (d dirWorkspace) Dir() string { return string(d) }
+
 // scriptedPrompter returns queued answers in order and records every prompt it receives.
 type scriptedPrompter struct {
 	t       *testing.T

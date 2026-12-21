@@ -4,6 +4,7 @@
 //
 //	/usr, /etc, /opt      read-only (the system's programs and libraries)
 //	the workspace         read-write, at its real path
+//	  its .git dirs       read-only (at the top of the workspace and one level down)
 //	/home/sandbox         read-write, persistent per workspace (HOME; build caches live here)
 //	/tmp                  an empty tmpfs, discarded after each command
 //	/proc, /dev           private instances
@@ -13,6 +14,10 @@
 // processes, and has no network unless Config.Network is set. The environment is cleared, so API keys
 // in the harness's environment never reach the command. The process can't gain privileges (bwrap sets
 // no_new_privs), and runs in a new session so it can't inject keystrokes into the terminal.
+//
+// Git metadata is read-only because git runs code from it outside the sandbox: hooks, and commands named
+// in its config (core.hooksPath, core.fsmonitor, filter drivers). A writable .git would let a sandboxed
+// command plant code that runs the next time the user runs git. Git commands that only read work.
 //
 // When the command's first process exits or bwrap is killed, the kernel kills everything left in the
 // container's PID namespace, so background jobs can't outlive the command.
@@ -55,9 +60,30 @@ func HomeFor(workspace string) (string, error) {
 	return filepath.Join(dir, "harnisch", "sandbox", hex.EncodeToString(sum[:8])), nil
 }
 
+// GitDirs returns the git directories that are mounted read-only: the workspace's own and those of
+// repositories one level below it. A .git file (a worktree or submodule) points elsewhere; if that is
+// inside the workspace it is one of these, and otherwise it isn't mounted at all.
+func (c Config) GitDirs() []string {
+	var dirs []string
+	add := func(dir string) {
+		p := filepath.Join(dir, ".git")
+		if info, err := os.Lstat(p); err == nil && info.IsDir() {
+			dirs = append(dirs, p)
+		}
+	}
+	add(c.Workspace)
+	entries, _ := os.ReadDir(c.Workspace)
+	for _, e := range entries {
+		if e.IsDir() && e.Name() != ".git" {
+			add(filepath.Join(c.Workspace, e.Name()))
+		}
+	}
+	return dirs
+}
+
 // Args returns the bwrap arguments that run script with bash in dir, which must be inside the
 // workspace. Mount order matters: later mounts go on top of earlier ones, so the workspace is bound
-// last in case it lies under /tmp or /home.
+// after /tmp and /home in case it lies under them, and its git directories after it.
 func (c Config) Args(dir, script string) []string {
 	args := []string{
 		"--unshare-all", // user, pid, ipc, uts, cgroup and network namespaces
@@ -83,6 +109,11 @@ func (c Config) Args(dir, script string) []string {
 	args = append(args,
 		"--bind", c.HomeDir, Home,
 		"--bind", c.Workspace, c.Workspace,
+	)
+	for _, g := range c.GitDirs() {
+		args = append(args, "--ro-bind", g, g)
+	}
+	args = append(args,
 		"--chdir", dir,
 		"--setenv", "PATH", path,
 		"--setenv", "HOME", Home,

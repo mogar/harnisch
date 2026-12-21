@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,22 +17,24 @@ import (
 )
 
 type Client struct {
-	Host  string // Ollama host, e.g. "http://localhost:11434"
-	name  string
-	model string
-	HTTP  *http.Client
+	Host string // Ollama host, e.g. "http://localhost:11434"
+	// NumCtx is the context window to request, in tokens; 0 leaves it to the server. Ollama's default is
+	// small, and when a prompt doesn't fit it silently drops the oldest messages.
+	NumCtx int
+	HTTP   *http.Client
+	name   string
+	model  string
 }
 
 func New(host, model string) *Client {
+	// Start from the default transport to keep its proxy settings and dial and TLS timeouts.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 100 * time.Second
 	return &Client{
 		Host:  strings.TrimRight(host, "/"),
 		name:  "ollama",
 		model: model,
-		HTTP: &http.Client{
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 100 * time.Second,
-			},
-		},
+		HTTP:  &http.Client{Transport: transport},
 	}
 }
 
@@ -94,6 +97,7 @@ type wireRequest struct {
 type wireChunk struct {
 	Message         wireMessage `json:"message"`
 	Done            bool        `json:"done"`
+	DoneReason      string      `json:"done_reason"` // "stop", or "length" when cut off by the token limit
 	PromptEvalCount int         `json:"prompt_eval_count"`
 	EvalCount       int         `json:"eval_count"`
 }
@@ -102,7 +106,7 @@ type wireChunk struct {
 
 // Flatten canonical model into ollama's format.
 // Two lossy conversions:
-//   - one flat content string, so multiple text blocks are concatenated with newlines
+//   - one flat content string, so multiple text (or thinking) blocks are joined with newlines
 //   - tool results are separate messages with the role "tool", identified by name instead of ID
 func toWire(msgs []chat.Message) []wireMessage {
 	var wireMsgs []wireMessage
@@ -114,9 +118,9 @@ func toWire(msgs []chat.Message) []wireMessage {
 		for _, block := range msg.Blocks {
 			switch b := block.(type) {
 			case chat.Text:
-				text.WriteString(b.Text)
+				appendLine(&text, b.Text)
 			case chat.Thinking:
-				thinking.WriteString(b.Text)
+				appendLine(&thinking, b.Text)
 			case chat.ToolUse:
 				calls = append(calls, wireToolCall{
 					Function: wireFunction{
@@ -146,6 +150,17 @@ func toWire(msgs []chat.Message) []wireMessage {
 	return wireMsgs
 }
 
+// appendLine appends s to b, separated by a newline from what b already holds.
+func appendLine(b *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString(s)
+}
+
 func toolDefs(tools []provider.ToolSpec) []wireToolDef {
 	var defs []wireToolDef
 	for _, t := range tools {
@@ -170,12 +185,16 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 		}}, msgs...)
 	}
 
-	body, err := json.Marshal(wireRequest{
+	wreq := wireRequest{
 		Model:    c.model,
 		Messages: msgs,
 		Tools:    toolDefs(req.Tools),
 		Stream:   true,
-	})
+	}
+	if c.NumCtx > 0 {
+		wreq.Options = map[string]any{"num_ctx": c.NumCtx}
+	}
+	body, err := json.Marshal(wreq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
@@ -211,7 +230,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 		var calls []chat.Block
 
 		// finish emits the complete message as blocks (thinking, text, then tool calls), then usage and done.
-		finish := func(usage *provider.Usage) {
+		finish := func(usage *provider.Usage, doneReason string) {
 			var blocks []chat.Block
 			if thinking.Len() > 0 {
 				blocks = append(blocks, chat.Thinking{Text: thinking.String()})
@@ -229,7 +248,10 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 				return
 			}
 			stop := provider.StopEndTurn
-			if len(calls) > 0 {
+			switch {
+			case doneReason == "length":
+				stop = provider.StopMaxTokens
+			case len(calls) > 0:
 				stop = provider.StopToolUse
 			}
 			send(ctx, events, provider.Event{Kind: provider.EventDone, Stop: stop})
@@ -242,10 +264,11 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 					return
 				}
 				if err == io.EOF {
-					finish(nil)
-					return
+					// The server closes the stream after the final chunk, so EOF before it means the
+					// response was cut off (e.g. the server crashed or ran out of memory).
+					err = errors.New("the stream ended before the response was complete")
 				}
-				send(ctx, events, provider.Event{Kind: provider.EventError, Err: fmt.Errorf("failed to decode response: %w", err)})
+				send(ctx, events, provider.Event{Kind: provider.EventError, Err: fmt.Errorf("ollama: %w", err)})
 				return
 			}
 
@@ -271,16 +294,33 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 			}
 
 			if chunk.Done {
+				if w := c.contextWarning(chunk); w != "" {
+					if !send(ctx, events, provider.Event{Kind: provider.EventWarning, Text: w}) {
+						return
+					}
+				}
 				finish(&provider.Usage{
 					InputTokens:  chunk.PromptEvalCount,
 					OutputTokens: chunk.EvalCount,
-				})
+				}, chunk.DoneReason)
 				return
 			}
 		}
 	}()
 
 	return events, nil
+}
+
+// contextWarning says when a response used nearly all of the context window. Ollama doesn't report
+// truncating a prompt, so this is a heuristic: when the window is full, older messages were probably
+// dropped. Prompt tokens reused from the server's cache may not be counted, so it can miss.
+func (c *Client) contextWarning(chunk wireChunk) string {
+	used := chunk.PromptEvalCount + chunk.EvalCount
+	if c.NumCtx <= 0 || used*10 < c.NumCtx*9 {
+		return ""
+	}
+	return fmt.Sprintf("this response used %d of the model's %d-token context window; Ollama silently drops the "+
+		"oldest messages once it is full (raise -num-ctx if memory allows, or start a new session)", used, c.NumCtx)
 }
 
 func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool {

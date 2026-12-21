@@ -37,7 +37,7 @@ func (b Bash) Description() string {
 	}
 	return `Run a shell command with bash -c, after the user approves it. Returns the combined stdout and stderr and the exit code.
 
-The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /etc, /opt). ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist. /tmp is emptied after every command.
+The command runs in a sandbox: only the workspace is writable (except .git, which is read-only, so git commands that only read work but commit, add, checkout and the like fail), and the rest of the filesystem shows just the system's programs and libraries (/usr, /etc, /opt). ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist. /tmp is emptied after every command.
 
 Each call starts a fresh shell: cd, exported variables and background jobs don't carry over to the next call. Stdin is empty, so interactive commands won't work. Long output keeps its beginning and end.`
 }

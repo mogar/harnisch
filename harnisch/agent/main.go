@@ -2,7 +2,7 @@
 //
 // example usage:
 //
-//	agent -model qwen3.5:35b -root ~/code/project
+//	agent -model qwen3.8:27b -root ~/code/project
 //	agent -provider anthropic -effort high -root ~/code/project
 //	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
 package main
@@ -16,7 +16,12 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
+
+	"golang.org/x/term"
 
 	"github.com/mogar/harnisch/internal/agent"
 	"github.com/mogar/harnisch/internal/chat"
@@ -27,8 +32,13 @@ import (
 	"github.com/mogar/harnisch/internal/provider/ollama"
 	"github.com/mogar/harnisch/internal/sandbox"
 	"github.com/mogar/harnisch/internal/store"
+	"github.com/mogar/harnisch/internal/termsafe"
 	"github.com/mogar/harnisch/internal/tool"
 )
+
+// shutdownGrace is how long a turn has to save its progress after SIGTERM or SIGHUP before the process
+// exits anyway (e.g. when it is stuck at a permission prompt that can't be interrupted).
+const shutdownGrace = 5 * time.Second
 
 const defaultSystemPrompt = `You are a coding assistant operating inside a workspace directory.
 
@@ -37,6 +47,38 @@ Do not guess at file contents. If a tool returns an error, read the error and
 adjust rather than repeating the same call.
 
 Answer concisely.`
+
+// handleTermination makes SIGTERM and SIGHUP end the program. begin marks the program as quitting and
+// returns the running turn's cancel function, if a turn is running. A running turn is cancelled so it
+// records its progress and the main loop can return; if it hasn't within shutdownGrace, or if no turn
+// was running (the program is waiting for input, which can't be interrupted), the terminal is put
+// back to normal and the process exits.
+func handleTermination(begin func() context.CancelFunc) {
+	termCh := make(chan os.Signal, 1)
+	signal.Notify(termCh, syscall.SIGTERM, syscall.SIGHUP)
+
+	fd := int(os.Stdin.Fd())
+	var saved *term.State
+	if term.IsTerminal(fd) {
+		saved, _ = term.GetState(fd) // cooked mode: input is in raw mode only while a line is read
+	}
+	go func() {
+		sig := <-termCh
+		if cancel := begin(); cancel != nil {
+			cancel()
+			time.Sleep(shutdownGrace)
+		}
+		if saved != nil {
+			term.Restore(fd, saved)
+		}
+		fmt.Fprintf(os.Stderr, "\nexiting on %v\n", sig)
+		code := 1
+		if s, ok := sig.(syscall.Signal); ok {
+			code = 128 + int(s)
+		}
+		os.Exit(code)
+	}()
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -49,7 +91,8 @@ func run() error {
 	var (
 		providerName = flag.String("provider", "ollama", "model provider: ollama or anthropic")
 		host         = flag.String("host", "http://localhost:11434", "Ollama server URL")
-		model        = flag.String("model", "", "model name (default qwen3.5:35b for ollama, "+anthropic.DefaultModel+" for anthropic)")
+		numCtx       = flag.Int("num-ctx", 32768, "ollama: context window in tokens (lower it if the model doesn't fit in memory; 0 uses the server default, which is small)")
+		model        = flag.String("model", "", "model name (default qwen3.8:27b for ollama, "+anthropic.DefaultModel+" for anthropic)")
 		effort       = flag.String("effort", "high", "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
 		noFallbacks  = flag.Bool("no-fallbacks", false, "anthropic: disable server-side refusal fallbacks")
 		rootDir      = flag.String("root", ".", "workspace root; tools cannot escape it")
@@ -68,9 +111,11 @@ func run() error {
 	case "ollama":
 		m := *model
 		if m == "" {
-			m = "qwen3.5:35b"
+			m = "qwen3.8:27b"
 		}
-		llm = ollama.New(*host, m)
+		c := ollama.New(*host, m)
+		c.NumCtx = *numCtx
+		llm = c
 	case "anthropic":
 		// Credentials come from the SDK's standard resolution: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
 		// or an `ant auth login` profile.
@@ -197,7 +242,7 @@ func run() error {
 	}
 
 	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
-	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits.")
+	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /new starts a new session.")
 	if prompter == nil {
 		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
 	}
@@ -214,12 +259,23 @@ func run() error {
 		fmt.Printf("%d saved permission grant(s) for this workspace; /grants lists them.\n", n)
 	}
 
-	// Signal handling: SIGINT cancels the turn
+	// Signal handling: SIGINT cancels the turn; SIGTERM and SIGHUP end the program.
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, os.Interrupt)
 	defer signal.Stop(sigCh)
+	var (
+		quitting   atomic.Bool
+		turnMu     sync.Mutex
+		cancelTurn context.CancelFunc // set while a turn runs
+	)
+	handleTermination(func() context.CancelFunc {
+		quitting.Store(true)
+		turnMu.Lock()
+		defer turnMu.Unlock()
+		return cancelTurn
+	})
 
-	for {
+	for !quitting.Load() {
 		fmt.Println()
 		raw, err := rl.ReadLine()
 		if errors.Is(err, lineedit.ErrInterrupt) {
@@ -248,6 +304,18 @@ func run() error {
 			}
 			continue
 		}
+		if line == "/new" {
+			a.Reset()
+			root.ForgetSeen()
+			previous := recorder.id
+			recorder.id = "" // the next message creates a new session
+			if previous != "" {
+				fmt.Printf("started a new session; the previous one was %s\n", previous)
+			} else {
+				fmt.Println("started a new session")
+			}
+			continue
+		}
 		if line == "/grants" {
 			printGrants(engine.Grants())
 			continue
@@ -272,6 +340,13 @@ func run() error {
 
 		// Fresh context on each turn
 		turnCtx, cancel := context.WithCancel(context.Background())
+		turnMu.Lock()
+		cancelTurn = cancel
+		turnMu.Unlock()
+		if quitting.Load() { // a termination signal arrived before the turn was registered
+			cancel()
+			break
+		}
 
 		// Watcher to convert signal into a context cancellation
 		done := make(chan struct{})
@@ -286,6 +361,9 @@ func run() error {
 
 		err = a.Turn(turnCtx, line, os.Stdout)
 		close(done)
+		turnMu.Lock()
+		cancelTurn = nil
+		turnMu.Unlock()
 		cancel() // always call cancel to avoid context leaks
 
 		if errors.Is(err, permissions.ErrInterrupted) {
@@ -293,7 +371,10 @@ func run() error {
 		}
 		fmt.Println()
 		if err != nil && !errors.Is(err, context.Canceled) {
-			fmt.Fprintln(os.Stderr, "turn failed: ", err)
+			fmt.Fprintln(os.Stderr, "turn failed: ", termsafe.Text(err.Error()))
+			if errors.Is(err, provider.ErrContextWindow) {
+				fmt.Fprintln(os.Stderr, "This session can't continue; /new starts a fresh one.")
+			}
 		}
 	}
 	return nil

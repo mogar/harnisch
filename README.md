@@ -42,7 +42,7 @@ a private (0600) SQLite file. Keep it on a local disk, not a network share.
 ./bin/agent -db off                                 # don't save
 ```
 
-`/session` prints the current session ID. Messages are append-only (enforced by the schema), and
+`/session` prints the current session ID, and `/new` starts a new session without restarting. Messages are append-only (enforced by the schema), and
 each loop step is saved in a single transaction. After resuming, files must be re-read before
 they can be edited.
 
@@ -52,6 +52,16 @@ Reads inside the workspace are allowed automatically. Writes inside the workspac
 `y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
 future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
 (outside the workspace, exec, network) can only be allowed once.
+
+Some paths inside the workspace are also asked about every time, whatever grants are in effect:
+
+* **Protected paths** (writes): `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.envrc` and
+  `.gitmodules`, at any depth. Writing to these can run code outside the sandbox later: git hooks and
+  config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv.
+* **Likely secrets** (reads): `.env` and `.env.*` (except `.example`/`.sample`/`.template`/`.dist`),
+  private keys (`*.pem`, `*.key`, `id_rsa`, ...), `.netrc`, `.npmrc`, and anything under `.ssh/`,
+  `.aws/` and the like. Reading one sends it to the model provider. `grep` skips these files unless
+  it's pointed at one directly.
 
 `/grants` lists the grants in effect; `/revoke <tool>` or `/revoke all` removes them.
 
@@ -74,6 +84,9 @@ there is no session or saved grant for commands. In the sandbox:
 
 * only the workspace is writable; `/usr`, `/etc` and `/opt` are read-only and nothing else exists
   (your home directory, other disks, and `/run` sockets such as ssh-agent are invisible)
+* `.git` directories (the workspace's own and those one level down) are read-only, so a command can't
+  plant hooks or config that git would later run outside the sandbox. Git commands that only read
+  (`status`, `diff`, `log`) work; `commit`, `add`, `checkout` and the like fail
 * no network unless started with `-sandbox-net`
 * the environment is cleared, so API keys don't leak into commands
 * it can't see or signal other processes, gain privileges, or type into your terminal
@@ -87,6 +100,11 @@ never falls back to running unsandboxed. `-no-bash` turns it off.
 
 Not yet limited: CPU, memory and process count. A runaway command can still use the whole machine
 until it times out.
+
+Not yet covered inside the sandbox: other paths that tools run code from (`.vscode/`, `.envrc`,
+`Makefile`, ...) stay writable by commands, and a `.git` directory deeper than one level, or one a
+command creates, is writable. The file tools still ask before every write to the protected paths
+listed under Permissions.
 
 ## Models Providers Supported
 
@@ -106,6 +124,12 @@ curl http://localhost:11434/api/chat -d '{
   }}]
 }' | jq '.message'
 ```
+
+The harness asks for a 32k-token context window (`-num-ctx 32768`). Ollama's own default is much
+smaller, and when a conversation doesn't fit it silently drops the oldest messages. A larger window
+needs more memory; if the model no longer fits on your GPU, lower `-num-ctx`. `-num-ctx 0` leaves it
+to the server. When a response uses 90% or more of the window, the harness prints a warning. This is a
+heuristic, because Ollama doesn't report truncation.
 
 ### anthropic
 

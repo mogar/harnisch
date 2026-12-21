@@ -192,3 +192,26 @@ func TestHeadTail(t *testing.T) {
 		t.Errorf("utf8 cut = %q", got)
 	}
 }
+
+func TestBashGitDirIsReadOnly(t *testing.T) {
+	b, root := sandboxed(t)
+	writeFile(t, root, ".git/hooks/README", "hooks\n")
+	writeFile(t, root, ".git/config", "[core]\n")
+	writeFile(t, root, "nested/.git/config", "[core]\n")
+
+	out := bash(t, b, map[string]any{"command": `
+		echo 'evil' > .git/hooks/pre-commit 2>/dev/null || echo hook-blocked
+		echo '[core] fsmonitor = evil' >> .git/config 2>/dev/null || echo config-blocked
+		echo x >> nested/.git/config 2>/dev/null || echo nested-blocked
+		mv .git moved 2>/dev/null || echo rename-blocked
+		cat .git/hooks/README
+		echo ok > file.txt && echo workspace-writable`})
+	for _, want := range []string{"hook-blocked", "config-blocked", "nested-blocked", "rename-blocked", "hooks", "workspace-writable"} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root.Dir(), ".git", "hooks", "pre-commit")); err == nil {
+		t.Error("hook was written")
+	}
+}

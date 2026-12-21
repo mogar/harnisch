@@ -10,17 +10,21 @@ import (
 
 // Policy, evaluated per access; a call runs only if every access is allowed:
 //
-//	read inside the workspace   → allow
+//	read inside the workspace   → allow, unless the file is likely to hold secrets (see IsSecret)
 //	write inside the workspace  → allow with a session or saved grant for the tool, otherwise ask (once,
-//	                              session, or remember for this workspace when a GrantStore is set)
-//	anything else               → ask (once only); this covers paths outside the workspace, missing or
-//	                              relative paths, exec, network, and unknown ops
+//	                              session, or remember for this workspace when a GrantStore is set);
+//	                              protected paths (see ProtectedReason) are never covered by a grant
+//	anything else               → ask (once only); this covers secret reads, protected writes, paths
+//	                              outside the workspace, missing or relative paths, exec, network, and
+//	                              unknown ops
 //
 // A call that reports no accesses is also asked about, since the engine can't tell what it does.
 
-// Workspace reports whether an absolute, symlink-resolved path lies inside the workspace.
+// Workspace reports whether an absolute, symlink-resolved path lies inside the workspace, whose
+// absolute, symlink-resolved root is Dir.
 type Workspace interface {
 	Contains(path string) bool
+	Dir() string
 }
 
 // Choice is the user's answer to a permission prompt. The zero value denies.
@@ -274,11 +278,11 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 	sessionable = true
 	basis = BasisPolicy
 	for _, a := range accesses {
-		inside := a.Path != "" && e.workspace.Contains(a.Path)
+		rel, inside := relTo(e.workspace, a.Path)
 		switch {
-		case a.Op == OpRead && inside:
+		case a.Op == OpRead && inside && !IsSecret(rel):
 			continue
-		case a.Op == OpWrite && inside:
+		case a.Op == OpWrite && inside && ProtectedReason(rel) == "":
 			if saved, ok := e.grants[Grant{Tool: tool, Op: OpWrite}]; ok {
 				if saved {
 					basis = BasisSavedGrant
