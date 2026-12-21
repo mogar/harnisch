@@ -22,6 +22,9 @@ type repl struct {
 	engine   *permissions.Engine
 	sigCh    <-chan os.Signal // Ctrl-C, for commands that can be cancelled
 	out      io.Writer
+	// loadSystem, if set, returns the system prompt for a new session, reading the AGENTS.md files
+	// again so edits to them take effect, and reports what it loaded on out.
+	loadSystem func(out io.Writer) string
 }
 
 // command is a slash command. Everything about it is defined here, once: /help, usage errors and
@@ -44,7 +47,7 @@ var errQuit = errors.New("quit")
 func commands() []command {
 	return []command{
 		{name: "help", help: "list the commands", run: (*repl).help},
-		{name: "new", help: "start a new session (the current one stays saved)", run: (*repl).newSession},
+		{name: "new", help: "start a new session (the current one stays saved), re-reading AGENTS.md", run: (*repl).newSession},
 		{name: "session", help: "show the current session's ID, for -resume", run: (*repl).session},
 		{name: "usage", help: "show token usage and how full the context window is", run: (*repl).usage},
 		{name: "compact", args: "[focus]", run: (*repl).compact,
@@ -130,6 +133,9 @@ func (r *repl) help(string) error {
 
 func (r *repl) newSession(string) error {
 	r.agent.Reset()
+	if r.loadSystem != nil {
+		r.agent.System = r.loadSystem(r.out)
+	}
 	r.root.ForgetSeen()
 	previous := r.recorder.id
 	r.recorder.id = "" // the next message creates a new session

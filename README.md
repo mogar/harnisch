@@ -32,6 +32,29 @@ Lines starting with `/` are commands; `/help` lists them. A line whose first wor
 handler, so `/help` and the usage errors can't fall out of step with what the commands do. To add one,
 add an entry there.
 
+## Instructions (AGENTS.md)
+
+Standing instructions for the model go in [AGENTS.md](https://agents.md) files, which are added to the
+system prompt:
+
+* `~/.config/harnisch/AGENTS.md` (or `$XDG_CONFIG_HOME/harnisch/`): your own, for every workspace
+* `AGENTS.md` in the workspace root: the project's. It comes after yours, and the model is told it is
+  the more specific of the two; what you say in the conversation overrides both
+
+They are read at startup and again on `/new`, so edit the file and run `/new` to try a change. The
+startup banner names the files it loaded; `-no-agents-md` turns them off.
+
+The workspace's file comes with the project, so anyone may have written it, and it is sent to the
+model provider without asking. It is loaded only if it resolves (following symlinks) to a regular text
+file inside the workspace that isn't one of the likely secrets listed under Permissions; otherwise the
+harness warns and skips it. Like anything the model reads, it can steer the model, but it can't change
+which tool calls need your approval.
+
+Each file is in every request, so it is capped at a tenth of the context window (between 4 KB and
+32 KB, about 10 KB with the Ollama defaults; `InstructionsShare` in
+[internal/tuning](internal/tuning/tuning.go)). A longer file is cut at a line, with a warning, and the
+model is told the rest was left out.
+
 ## Sessions
 
 Every conversation is saved to `~/.local/share/harnisch/sessions.db` (or `$XDG_DATA_HOME/harnisch/`),

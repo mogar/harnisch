@@ -1,0 +1,55 @@
+# AGENTS.md
+
+Harnisch is an LLM agent harness in Go whose priority is safety: tools are permission-checked, shell
+commands are sandboxed, and sessions and permission decisions are logged append-only. README.md
+describes how it behaves for users; read the section for the area you're changing.
+
+## Build and check
+
+```sh
+gofmt -w harnisch internal   # before finishing; never format vendor/
+go vet ./...
+go test ./...                # no Ollama server or API key needed
+go build -o bin/agent ./harnisch/agent
+```
+
+- Needs cgo and gcc (SQLite). bubblewrap (`bwrap`) is needed for the sandbox tests.
+- Dependencies are vendored. After changing go.mod, run `go mod tidy && go mod vendor`; don't edit
+  `vendor/` by hand.
+
+## Layout
+
+- `harnisch/agent/`: the CLI. Flags and wiring are in `main.go`. Slash commands are entries in the
+  table in `commands.go`; add a command there and nowhere else.
+- `internal/agent/`: the loop, context accounting, trimming and compaction.
+- `internal/tool/`: tools. `fs.go` holds the file tools and `Root`, which tracks what the model has read.
+- `internal/permissions/`: the policy engine, plus protected and secret paths (`sensitive.go`).
+- `internal/sandbox/`: the bubblewrap command line.
+- `internal/provider/`: the provider interface, with `ollama/` and `anthropic/` behind it. Only
+  `provider/anthropic` may import the Anthropic SDK.
+- `internal/store/`: SQLite sessions, usage, audit log and grants.
+- `internal/tuning/`: every context-window threshold. Put new ones here, documented the same way.
+
+## Rules that keep it safe
+
+Breaking any of these is a security bug, even if every test passes.
+
+- A tool resolves its paths in `Prepare` and reports them as `Accesses`. `Run` may touch only those.
+- The permission decision is written to the audit log before the tool runs; if the write fails, the
+  tool doesn't run.
+- Commands never run outside the sandbox. If bubblewrap doesn't work, the bash tool is disabled.
+- Text from the model, files or tools passes through `termsafe` before it reaches the terminal:
+  `Text` for prose, `Strict` for anything the user must judge exactly, such as tool names, paths and
+  commands.
+- Messages and the audit log are append-only, which the schema enforces. Record a change of state as a
+  new message, as compaction does. Never edit a shipped migration; add a new one.
+- Anything sent to the provider without asking, such as AGENTS.md, must pass the checks a read would:
+  inside the workspace after resolving symlinks, and not a likely secret.
+
+## Style
+
+- Doc comments are full sentences that explain why, not just what.
+- New behaviour comes with tests, including the refusal and edge cases. The tests use real temporary
+  directories (see `newWorkspace` in `internal/tool/fs_test.go`) and recorded provider streams.
+- When behaviour visible to users changes, update README.md in the same change.
+- Errors and messages meant for the model say what to do next, such as "read it again first".

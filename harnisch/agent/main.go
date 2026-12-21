@@ -25,6 +25,7 @@ import (
 
 	"github.com/mogar/harnisch/internal/agent"
 	"github.com/mogar/harnisch/internal/chat"
+	"github.com/mogar/harnisch/internal/instructions"
 	"github.com/mogar/harnisch/internal/lineedit"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/provider"
@@ -85,6 +86,23 @@ func handleTermination(begin func() context.CancelFunc) {
 	}()
 }
 
+// systemPrompt returns the default system prompt followed by the instructions in the AGENTS.md files,
+// telling the user on out which files were loaded and any problem with them.
+func systemPrompt(root *tool.Root, maxInputTokens int, out io.Writer) string {
+	opts := instructions.Options{Workspace: root, Limit: instructions.Limit(maxInputTokens)}
+	if path, err := instructions.UserFile(); err == nil {
+		opts.UserFile = path
+	}
+	ins, warns := instructions.Load(opts)
+	for _, w := range warns {
+		fmt.Fprintf(out, "[warning: %s]\n", termsafe.Text(w))
+	}
+	if len(ins.Sources) > 0 {
+		fmt.Fprintf(out, "instructions: %s\n", termsafe.Text(ins.Summary()))
+	}
+	return defaultSystemPrompt + ins.Prompt()
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: ", err)
@@ -109,6 +127,7 @@ func run() error {
 		showAudit    = flag.Int("audit", 0, "print the last N permission decisions for this workspace and exit")
 		noBash       = flag.Bool("no-bash", false, "don't offer the sandboxed bash tool")
 		sandboxNet   = flag.Bool("sandbox-net", false, "give sandboxed commands network access")
+		noAgentsMD   = flag.Bool("no-agents-md", false, "don't load instructions from AGENTS.md files")
 	)
 	flag.Parse()
 
@@ -245,12 +264,19 @@ func run() error {
 		prompter = permissions.NewTerminalPrompter(rl, os.Stdout, root)
 	}
 
+	// The system prompt, with the AGENTS.md instructions read afresh (at startup and on /new).
+	loadSystem := func(out io.Writer) string {
+		if *noAgentsMD {
+			return defaultSystemPrompt
+		}
+		return systemPrompt(root, llm.Capabilities().MaxInputTokens, out)
+	}
+
 	engine := permissions.NewEngine(root, prompter)
 	a := &agent.Agent{
 		Provider:       llm,
 		Tools:          registry,
 		Permissions:    engine,
-		System:         defaultSystemPrompt,
 		MaxResultBytes: root.ResultLimit(),
 		ForgetOutputs:  root.ForgetCalls,
 	}
@@ -266,6 +292,7 @@ func run() error {
 	}
 
 	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
+	a.System = loadSystem(os.Stdout) // after the banner, so its report follows it
 	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /help lists the commands.")
 	if prompter == nil {
 		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
@@ -293,7 +320,7 @@ func run() error {
 		turnMu     sync.Mutex
 		cancelTurn context.CancelFunc // set while a turn runs
 	)
-	cmds := &repl{agent: a, root: root, recorder: recorder, engine: engine, sigCh: sigCh, out: os.Stdout}
+	cmds := &repl{agent: a, root: root, recorder: recorder, engine: engine, sigCh: sigCh, out: os.Stdout, loadSystem: loadSystem}
 	handleTermination(func() context.CancelFunc {
 		quitting.Store(true)
 		turnMu.Lock()

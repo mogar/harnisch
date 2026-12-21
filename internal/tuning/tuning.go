@@ -49,6 +49,17 @@ const (
 	EditContext = 5
 )
 
+// Instructions files (AGENTS.md), which go in the system prompt and so are in every request.
+const (
+	// InstructionsShare: each instructions file may fill at most 1/InstructionsShare of the window; the
+	// rest of a longer file is left out, with a note. Lowering it allows longer files at the cost of room
+	// for the conversation, on every request. With the Ollama defaults a tenth is about 10 KB.
+	InstructionsShare = 10
+	// MinInstructionBytes and MaxInstructionBytes bound the cap, as for tool results.
+	MinInstructionBytes = 4 * 1024
+	MaxInstructionBytes = 32 * 1024
+)
+
 // Trimming old tool output. It costs no model call, but the model loses what it hasn't restated.
 const (
 	// TrimAt is the percentage of the window a request must reach before old tool output is trimmed.
