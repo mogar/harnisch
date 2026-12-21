@@ -158,8 +158,9 @@ Credentials are resolved by the SDK: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_T
 After each turn the harness prints how full the context window is, e.g.
 `[context: 18.2k of 24.6k tokens (74%)]`; `/usage` shows it too. Before each request it estimates the
 request's size and refuses to send one that won't fit, since Ollama would silently drop the oldest
-messages. If your message is what tipped it over, it isn't sent or kept; otherwise `/new` starts a
-fresh session.
+messages. If a request doesn't fit (or the model runs out of room mid-response), the harness
+compacts the conversation, as below, and tries once more. If it still doesn't fit and your message is
+what tipped it over, it isn't sent or kept; otherwise `/new` starts a fresh session.
 
 The estimate converts the request's bytes to tokens at the rate the provider's last report showed. The
 first request of a run uses a cautious guess of 3 bytes per token, so a resumed long session may be
@@ -186,6 +187,18 @@ To make the window last:
   keeps everything.
 - Lines the model saw only in trimmed output no longer count as read, so it must read them again
   before editing them.
+- If trimming can't bring a request under 70%, the conversation is compacted: the model writes a
+  summary of the earlier part (the user's requests and constraints, what was done and learned, the
+  files involved, decisions, and the next step), which replaces it. The latest messages, up to a fifth
+  of the window, are kept as they were, along with the user's latest request word for word. The
+  summary request carries the earlier conversation as a plain transcript, with tool output shortened
+  to fit, and no tools. It runs automatically only if it would summarize at least a quarter of the
+  window.
+- `/compact [focus]` compacts on demand; the optional focus says what the summary should pay most
+  attention to, e.g. `/compact the failing parser tests`.
+- A compaction is stored as a marker message in the session, so the history stays append-only and
+  complete, and a resumed session continues from the summary. Files read before a compaction must be
+  read again before they can be edited.
 
 ## Contributing
 

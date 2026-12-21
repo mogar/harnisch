@@ -33,7 +33,7 @@ func trimmedString(n int) string {
 }
 
 // trim marks the output of older tool calls as trimmed if the request for the turn starting at message
-// start would fill trimAt percent of the window. It returns the IDs of the calls it trimmed.
+// start of the window would fill trimAt percent of it. It returns the IDs of the calls it trimmed.
 func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 	limit := a.Provider.Capabilities().MaxInputTokens
 	if limit <= 0 {
@@ -51,9 +51,10 @@ func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 		signed   bool // its message has to be sent back unmodified
 		repeated bool
 	}
+	msgs := a.window()
 	calls := make(map[string]*callInfo)
 	lastWithKey := make(map[string]*callInfo)
-	for _, m := range a.Messages {
+	for _, m := range msgs {
 		if m.Role != chat.RoleAssistant {
 			continue
 		}
@@ -77,7 +78,7 @@ func (a *Agent) trim(start int, specs []provider.ToolSpec) []string {
 		repeated bool
 	}
 	var cands []candidate
-	for _, m := range a.Messages[:protectedFrom(a.Messages)] {
+	for _, m := range msgs[:protectedFrom(msgs)] {
 		for _, b := range m.Blocks {
 			r, ok := b.(chat.ToolResult)
 			if !ok || a.trimmed[r.ID] || len(r.Content) < minTrimBytes {

@@ -7,7 +7,9 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go/v2"
@@ -358,7 +360,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 		}
 		if err := stream.Err(); err != nil {
 			if ctx.Err() == nil {
-				send(ctx, events, provider.Event{Kind: provider.EventError, Err: fmt.Errorf("anthropic stream: %w", err)})
+				send(ctx, events, provider.Event{Kind: provider.EventError, Err: streamError(err)})
 			}
 			return
 		}
@@ -392,6 +394,17 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	}()
 
 	return events, nil
+}
+
+// streamError wraps a failed request's error, marking one for a prompt too long for the context window
+// as provider.ErrContextWindow. The API gives that case no error code, only a message.
+func streamError(err error) error {
+	var apiErr *sdk.Error
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(apiErr.Message), "prompt is too long") {
+		return fmt.Errorf("%w: anthropic: %s", provider.ErrContextWindow, apiErr.Message)
+	}
+	return fmt.Errorf("anthropic stream: %w", err)
 }
 
 func refusalDetail(d sdk.BetaRefusalStopDetails) string {

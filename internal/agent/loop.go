@@ -118,22 +118,43 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 		Role:   chat.RoleUser,
 		Blocks: []chat.Block{chat.Text{Text: userText}},
 	})
+	userMsg := len(a.Messages) - 1
 
 	maxTurns := a.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 100
 	}
 
+	specs := a.toolSpecs()
+	retried := false // whether this step has been retried after compacting
 	for turn := 0; turn < maxTurns; turn++ {
-		assistant, stop, err := a.stream(ctx, out)
+		if err := a.makeRoom(ctx, out, specs); err != nil {
+			return err
+		}
+		assistant, stop, err := a.stream(ctx, out, specs)
+
+		var notSent *notSentError
+		unsent := errors.As(err, &notSent)
+		overflow := unsent || stop.reason == provider.StopContextWindow ||
+			(err != nil && errors.Is(err, provider.ErrContextWindow))
+		if overflow && !retried && ctx.Err() == nil {
+			retried = true
+			fmt.Fprint(out, "\n[context: the conversation doesn't fit in the context window]\n")
+			if a.compactToRetry(ctx, out) {
+				// Send the step again. A response cut off by the full window is dropped: it was shown,
+				// but it may be incomplete, and keeping it would leave less room for the retry.
+				turn--
+				continue
+			}
+		}
+		if unsent && turn == 0 {
+			// The model never saw this message. Drop it, so the user can send something shorter, or
+			// start over, without it taking up room.
+			a.dropMessage(userMsg)
+			return fmt.Errorf("%w; your message was not sent", err)
+		}
 		if len(assistant.Blocks) > 0 {
 			a.Messages = append(a.Messages, assistant)
-		}
-		if err != nil && turn == 0 && errors.Is(err, provider.ErrContextWindow) {
-			// The check before sending failed, so the model never saw this message. Drop it, so the user
-			// can send something shorter, or start over, without it taking up room.
-			a.Messages = a.Messages[:len(a.Messages)-1]
-			return fmt.Errorf("%w; your message was not sent", err)
 		}
 		if err != nil {
 			reason := "the response failed before this tool call could run"
@@ -186,6 +207,7 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 			return fmt.Errorf("saving session: %w", err)
 		}
 
+		retried = false
 		if stopErr != nil {
 			return stopErr // the user interrupted a permission prompt
 		}
@@ -196,6 +218,26 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 	return fmt.Errorf("max turns exceeded (%d)", maxTurns)
 }
 
+// notSentError reports a request that wasn't sent because it wouldn't fit in the context window.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// dropMessage removes message i, which hasn't been recorded, keeping the compaction markers after it
+// pointing at the same messages.
+func (a *Agent) dropMessage(i int) {
+	a.Messages = append(a.Messages[:i:i], a.Messages[i+1:]...)
+	for j := i; j < len(a.Messages); j++ {
+		if isMarker(a.Messages[j]) {
+			if c := a.Messages[j].Blocks[0].(chat.Compaction); c.KeepFrom > i {
+				c.KeepFrom--
+				a.Messages[j].Blocks = []chat.Block{c}
+			}
+		}
+	}
+}
+
 // streamStop records why the model stopped.
 type streamStop struct {
 	reason provider.StopReason
@@ -204,7 +246,7 @@ type streamStop struct {
 
 // stream runs one inference call. Deltas are printed as they arrive; the returned message holds the
 // blocks the provider emitted for the finished response.
-func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, streamStop, error) {
+func (a *Agent) stream(ctx context.Context, out io.Writer, specs []provider.ToolSpec) (chat.Message, streamStop, error) {
 	msg := chat.Message{
 		Role:     chat.RoleAssistant,
 		Provider: a.Provider.Name(),
@@ -212,19 +254,11 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 	}
 	var stop streamStop
 
-	specs := a.toolSpecs()
-	start := currentTurnStart(a.Messages)
-	if ids := a.trim(start, specs); len(ids) > 0 {
-		fmt.Fprintf(out, "\n[context: removed the output of %d earlier tool call(s) to make room]\n", len(ids))
-		if a.ForgetOutputs != nil {
-			a.ForgetOutputs(ids)
-		}
-	}
 	// A request that doesn't fit would fail, or worse, be silently cut short by the provider.
-	msgs := a.requestMessages(start)
+	msgs := a.requestMessages(currentTurnStart(a.window()))
 	reqBytes := requestBytes(a.System, specs, msgs)
 	if err := a.checkFits(reqBytes); err != nil {
-		return msg, stop, err
+		return msg, stop, &notSentError{err}
 	}
 
 	events, err := a.Provider.Stream(ctx, provider.Request{

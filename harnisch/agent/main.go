@@ -265,6 +265,7 @@ func run() error {
 
 	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
 	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /new starts a new session.")
+	fmt.Println("/compact [focus] summarizes the conversation so far to free up context.")
 	if prompter == nil {
 		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
 	}
@@ -347,6 +348,10 @@ func run() error {
 			revoke(ctx, engine, strings.TrimSpace(arg))
 			continue
 		}
+		if cmd, arg, _ := strings.Cut(line, " "); cmd == "/compact" {
+			compactNow(a, strings.TrimSpace(arg), sigCh)
+			continue
+		}
 		if line == "/usage" {
 			fmt.Printf("in=%d out=%d cache_read=%d cache_write=%d\n",
 				a.Usage.InputTokens, a.Usage.OutputTokens,
@@ -403,4 +408,28 @@ func run() error {
 		fmt.Printf("[context: %s]\n", a.ContextUse())
 	}
 	return nil
+}
+
+// compactNow runs /compact: it summarizes the conversation so far, keeping the latest messages. Ctrl-C
+// cancels it.
+func compactNow(a *agent.Agent, focus string, sigCh <-chan os.Signal) {
+	select { // drop a Ctrl-C that arrived while nothing was running
+	case <-sigCh:
+	default:
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-sigCh:
+			fmt.Print("\n[interrupted]\n")
+			cancel()
+		case <-done:
+		}
+	}()
+	if err := a.Compact(ctx, focus, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "compact failed:", termsafe.Text(err.Error()))
+	}
 }

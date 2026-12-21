@@ -26,6 +26,7 @@ const (
 	KindToolUse    BlockKind = "tool_use"
 	KindToolResult BlockKind = "tool_result"
 	KindOpaque     BlockKind = "opaque"
+	KindCompaction BlockKind = "compaction"
 )
 
 // A Block is one unit of a conversation.
@@ -94,6 +95,19 @@ type Opaque struct {
 
 func (o Opaque) Kind() BlockKind {
 	return KindOpaque
+}
+
+// Compaction marks where the conversation was compacted: from here on, the model sees Summary in place
+// of the history before message KeepFrom (an index into the whole conversation), followed by the
+// messages from KeepFrom on, leaving out this and any earlier markers. It is the only block of its
+// message, which is never sent to a provider as it is.
+type Compaction struct {
+	Summary  string `json:"summary"`
+	KeepFrom int    `json:"keep_from"`
+}
+
+func (c Compaction) Kind() BlockKind {
+	return KindCompaction
 }
 
 // Message is a single message in a conversation, consisting of a role and a block.
@@ -207,6 +221,12 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 				return fmt.Errorf("failed to unmarshal opaque block: %w", err)
 			}
 			block = opaque
+		case KindCompaction:
+			var c Compaction
+			if err := json.Unmarshal(wb.Data, &c); err != nil {
+				return fmt.Errorf("failed to unmarshal compaction block: %w", err)
+			}
+			block = c
 		default:
 			return fmt.Errorf("unknown block kind: %s", wb.Kind)
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -409,6 +410,22 @@ func TestStreamErrorIsReported(t *testing.T) {
 	r := collect(t, c, provider.Request{Messages: []chat.Message{userMsg("hi")}})
 	if r.err == nil || !strings.Contains(r.err.Error(), "429") {
 		t.Errorf("err = %v, want a 429", r.err)
+	}
+}
+
+func TestPromptTooLongIsAContextWindowError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`)
+	}))
+	defer srv.Close()
+	c := New("", Options{ClientOptions: []option.RequestOption{
+		option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMaxRetries(0),
+	}})
+	r := collect(t, c, provider.Request{Messages: []chat.Message{userMsg("hi")}})
+	if !errors.Is(r.err, provider.ErrContextWindow) || !strings.Contains(r.err.Error(), "210000 tokens") {
+		t.Errorf("err = %v, want a context window error", r.err)
 	}
 }
 

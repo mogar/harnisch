@@ -86,16 +86,17 @@ func messageBytes(m chat.Message) int {
 }
 
 // requestMessages returns the history as a request carries it when the current turn starts at message
-// start: the output of trimmed tool calls is replaced with a note (see trim), and for a provider whose
-// model uses thinking only from the current turn, earlier thinking is left out. The stored history
-// keeps everything.
+// start of the window (see window): the output of trimmed tool calls is replaced with a note (see trim),
+// and for a provider whose model uses thinking only from the current turn, earlier thinking is left out.
+// The stored history keeps everything.
 func (a *Agent) requestMessages(start int) []chat.Message {
+	msgs := a.window()
 	dropThinking := a.Provider.Capabilities().CurrentThinkingOnly
 	if !dropThinking && len(a.trimmed) == 0 {
-		return a.Messages
+		return msgs
 	}
-	out := make([]chat.Message, 0, len(a.Messages))
-	for i, m := range a.Messages {
+	out := make([]chat.Message, 0, len(msgs))
+	for i, m := range msgs {
 		dropHere := dropThinking && i < start && m.Role == chat.RoleAssistant
 		if !dropHere && !a.hasTrimmed(m) {
 			out = append(out, m)
@@ -192,7 +193,7 @@ func kilo(n int) string {
 // turns, so the next request starts a new turn and all the thinking so far counts as earlier.
 func (a *Agent) ContextUse() ContextUse {
 	return ContextUse{
-		Tokens: a.meter.estimate(requestBytes(a.System, a.toolSpecs(), a.requestMessages(len(a.Messages)))),
+		Tokens: a.meter.estimate(requestBytes(a.System, a.toolSpecs(), a.requestMessages(len(a.window())))),
 		Limit:  a.Provider.Capabilities().MaxInputTokens,
 	}
 }

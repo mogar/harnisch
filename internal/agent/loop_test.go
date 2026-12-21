@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -404,12 +405,18 @@ func TestCancellationSettlesToolUses(t *testing.T) {
 type scriptedProvider struct {
 	scripts [][]provider.Event
 	calls   int
+	caps    provider.Capabilities
+	reqs    []provider.Request // the requests received, in order
 }
 
 func (p *scriptedProvider) Name() string                        { return "scripted" }
 func (p *scriptedProvider) Model() string                       { return "scripted-model" }
-func (p *scriptedProvider) Capabilities() provider.Capabilities { return provider.Capabilities{} }
+func (p *scriptedProvider) Capabilities() provider.Capabilities { return p.caps }
 func (p *scriptedProvider) Stream(ctx context.Context, req provider.Request) (<-chan provider.Event, error) {
+	p.reqs = append(p.reqs, req)
+	if p.calls >= len(p.scripts) {
+		return nil, fmt.Errorf("unscripted request %d", p.calls+1)
+	}
 	script := p.scripts[p.calls]
 	p.calls++
 	ch := make(chan provider.Event, len(script))
