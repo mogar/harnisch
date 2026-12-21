@@ -1,14 +1,9 @@
 # Harnisch - A safe LLM harness
 
-## TODO
+## ToDo
 
 * multi-line support in input
-* on maxTurns expiration, request to continue instead of stopping
 * print bash output in real time
-
-## Future Features
-
-* dealing with long context (running out of prompt space)
 * read only git tools (status, diff, log)
 * plan vs steps view
 * token limits
@@ -28,6 +23,14 @@ go build -o bin/agent ./harnisch/agent
 
 The session store uses `mattn/go-sqlite3`, which compiles SQLite's C source via cgo, so a C compiler
 (`gcc`) is required.
+
+## Commands
+
+Lines starting with `/` are commands; `/help` lists them. A line whose first word is a path, like
+`/etc/hosts looks wrong`, goes to the model. Each command is one entry in the table in
+[harnisch/agent/commands.go](harnisch/agent/commands.go), which holds its name, argument, help text and
+handler, so `/help` and the usage errors can't fall out of step with what the commands do. To add one,
+add an entry there.
 
 ## Sessions
 

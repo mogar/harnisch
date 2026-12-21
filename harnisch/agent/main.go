@@ -264,8 +264,7 @@ func run() error {
 	}
 
 	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
-	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /new starts a new session.")
-	fmt.Println("/compact [focus] summarizes the conversation so far to free up context.")
+	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /help lists the commands.")
 	if prompter == nil {
 		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
 	}
@@ -292,6 +291,7 @@ func run() error {
 		turnMu     sync.Mutex
 		cancelTurn context.CancelFunc // set while a turn runs
 	)
+	cmds := &repl{agent: a, root: root, recorder: recorder, engine: engine, sigCh: sigCh, out: os.Stdout}
 	handleTermination(func() context.CancelFunc {
 		quitting.Store(true)
 		turnMu.Lock()
@@ -316,47 +316,10 @@ func run() error {
 		if line == "" {
 			continue
 		}
-		if line == "/quit" || line == "/exit" {
-			// TODO: dictionary of commands instead of hard coding
-			break
-		}
-		if line == "/session" {
-			if recorder.id == "" {
-				fmt.Println("no session saved yet")
-			} else {
-				fmt.Printf("session %s (resume with -resume %s)\n", recorder.id, recorder.id)
+		if isCommand(line) {
+			if err := cmds.runCommand(line); errors.Is(err, errQuit) {
+				break
 			}
-			continue
-		}
-		if line == "/new" {
-			a.Reset()
-			root.ForgetSeen()
-			previous := recorder.id
-			recorder.id = "" // the next message creates a new session
-			if previous != "" {
-				fmt.Printf("started a new session; the previous one was %s\n", previous)
-			} else {
-				fmt.Println("started a new session")
-			}
-			continue
-		}
-		if line == "/grants" {
-			printGrants(engine.Grants())
-			continue
-		}
-		if cmd, arg, _ := strings.Cut(line, " "); cmd == "/revoke" {
-			revoke(ctx, engine, strings.TrimSpace(arg))
-			continue
-		}
-		if cmd, arg, _ := strings.Cut(line, " "); cmd == "/compact" {
-			compactNow(a, strings.TrimSpace(arg), sigCh)
-			continue
-		}
-		if line == "/usage" {
-			fmt.Printf("in=%d out=%d cache_read=%d cache_write=%d\n",
-				a.Usage.InputTokens, a.Usage.OutputTokens,
-				a.Usage.CacheReadTokens, a.Usage.CacheWriteTokens)
-			fmt.Printf("context: %s\n", a.ContextUse())
 			continue
 		}
 
@@ -408,28 +371,4 @@ func run() error {
 		fmt.Printf("[context: %s]\n", a.ContextUse())
 	}
 	return nil
-}
-
-// compactNow runs /compact: it summarizes the conversation so far, keeping the latest messages. Ctrl-C
-// cancels it.
-func compactNow(a *agent.Agent, focus string, sigCh <-chan os.Signal) {
-	select { // drop a Ctrl-C that arrived while nothing was running
-	case <-sigCh:
-	default:
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-sigCh:
-			fmt.Print("\n[interrupted]\n")
-			cancel()
-		case <-done:
-		}
-	}()
-	if err := a.Compact(ctx, focus, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintln(os.Stderr, "compact failed:", termsafe.Text(err.Error()))
-	}
 }

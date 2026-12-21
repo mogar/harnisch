@@ -170,35 +170,3 @@ func printAudit(ctx context.Context, st *store.Store, root string, limit int) er
 	}
 	return nil
 }
-
-func printGrants(grants []permissions.GrantInfo) {
-	if len(grants) == 0 {
-		fmt.Println("no grants; tools ask before writing")
-		return
-	}
-	for _, g := range grants {
-		scope := "this session"
-		if g.Saved {
-			scope = "saved for this workspace"
-		}
-		fmt.Printf("%-16s %-6s %s\n", g.Tool, g.Op, scope)
-	}
-	fmt.Println("/revoke <tool> or /revoke all removes grants.")
-}
-
-func revoke(ctx context.Context, e *permissions.Engine, arg string) {
-	if arg == "" {
-		fmt.Println("usage: /revoke <tool> or /revoke all")
-		return
-	}
-	tool := arg
-	if arg == "all" {
-		tool = ""
-	}
-	n, err := e.Revoke(ctx, tool)
-	if err != nil {
-		fmt.Printf("revoked %d grant(s) for this session, but the saved ones may remain: %v\n", n, err)
-		return
-	}
-	fmt.Printf("revoked %d grant(s)\n", n)
-}
