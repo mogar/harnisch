@@ -186,7 +186,8 @@ func TestShiftSeen(t *testing.T) {
 	ranges := []lineRange{{1, 10}, {20, 30}}
 	spans := []editSpan{{from: 5, to: 5, delta: 2}, {from: 25, to: 26, delta: -1}}
 	got := shiftSeen(ranges, spans)
-	want := []lineRange{{1, 12}, {22, 31}}
+	// Replaced lines 5 and 25-26 drop out; the rest move by the deltas before them.
+	want := []lineRange{{1, 4}, {8, 12}, {22, 26}, {28, 31}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", got, want)
 	}

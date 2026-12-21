@@ -175,6 +175,17 @@ To make the window last:
 - For Ollama, thinking from earlier turns isn't sent back; only the current turn's is. The stored
   session keeps all of it. (Anthropic keeps it, since removing it would break the prompt cache.)
 - The system prompt asks the model to use `grep` and partial reads rather than reading whole files.
+- When a request would fill 70% of the window, the output of older tool calls is replaced with a
+  note (`[this output was removed …]`), until the conversation is under 40%. Output that a later,
+  identical call repeated (e.g. the same file read again) goes first, then the oldest. The last three
+  steps' output, and results under 256 bytes, are kept. A trimmed call's long string inputs (e.g. a
+  file's contents passed to `create_file`) are shortened too, except in messages with signed
+  thinking, which Anthropic requires to be sent back unchanged. Trimming happens in one large step
+  rather than a little each turn, so the start of the conversation stays the same between requests
+  and the prompt cache keeps working. The harness prints a line when it trims, and the stored session
+  keeps everything.
+- Lines the model saw only in trimmed output no longer count as read, so it must read them again
+  before editing them.
 
 ## Contributing
 

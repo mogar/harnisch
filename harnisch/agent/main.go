@@ -250,6 +250,7 @@ func run() error {
 		Permissions:    engine,
 		System:         defaultSystemPrompt,
 		MaxResultBytes: root.ResultLimit(),
+		ForgetOutputs:  root.ForgetCalls,
 	}
 	if st != nil {
 		a.Recorder = recorder

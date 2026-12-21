@@ -59,15 +59,19 @@ type Agent struct {
 	MaxTurns    int
 	// MaxResultBytes caps each tool result (see tool.ResultLimit); 0 means tool.MaxResultBytes.
 	MaxResultBytes int
-	Recorder       Recorder // nil keeps the session in memory only
-	Auditor        Auditor  // nil keeps no audit log
+	// ForgetOutputs, if set, is called with the IDs of tool calls whose output has been trimmed from
+	// the conversation, so the tools stop counting on the model having seen it (see tool.Root.ForgetCalls).
+	ForgetOutputs func(ids []string)
+	Recorder      Recorder // nil keeps the session in memory only
+	Auditor       Auditor  // nil keeps no audit log
 
 	Messages []chat.Message
 	Usage    provider.Usage // accumulated across the session
 
-	saved        int           // Messages[:saved] have been recorded
-	pendingUsage []UsageRecord // usage not yet recorded
-	meter        contextMeter  // estimates the size of requests
+	saved        int             // Messages[:saved] have been recorded
+	pendingUsage []UsageRecord   // usage not yet recorded
+	meter        contextMeter    // estimates the size of requests
+	trimmed      map[string]bool // IDs of tool calls whose output is left out of requests
 }
 
 // Resume continues a stored session. Its messages are already recorded.
@@ -83,6 +87,7 @@ func (a *Agent) Reset() {
 	a.Usage = provider.Usage{}
 	a.saved = 0
 	a.pendingUsage = nil
+	a.trimmed = nil
 }
 
 // flush records everything since the last successful flush. It runs even when ctx was cancelled,
@@ -208,8 +213,15 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 	var stop streamStop
 
 	specs := a.toolSpecs()
+	start := currentTurnStart(a.Messages)
+	if ids := a.trim(start, specs); len(ids) > 0 {
+		fmt.Fprintf(out, "\n[context: removed the output of %d earlier tool call(s) to make room]\n", len(ids))
+		if a.ForgetOutputs != nil {
+			a.ForgetOutputs(ids)
+		}
+	}
 	// A request that doesn't fit would fail, or worse, be silently cut short by the provider.
-	msgs := a.requestMessages(currentTurnStart(a.Messages))
+	msgs := a.requestMessages(start)
 	reqBytes := requestBytes(a.System, specs, msgs)
 	if err := a.checkFits(reqBytes); err != nil {
 		return msg, stop, err
@@ -313,7 +325,7 @@ func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (
 		return errorResult(call, verdict.Message), nil
 	}
 
-	result, err := prepared.Run(ctx)
+	result, err := prepared.Run(tool.WithCallID(ctx, call.ID))
 	if err != nil {
 		return errorResult(call, fmt.Sprintf("tool %s execution failed: %v", call.Name, err)), nil
 	}

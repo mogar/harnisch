@@ -86,22 +86,41 @@ func messageBytes(m chat.Message) int {
 }
 
 // requestMessages returns the history as a request carries it when the current turn starts at message
-// start. For a provider whose model uses thinking only from the current turn, earlier thinking is left
-// out; the stored history keeps it.
+// start: the output of trimmed tool calls is replaced with a note (see trim), and for a provider whose
+// model uses thinking only from the current turn, earlier thinking is left out. The stored history
+// keeps everything.
 func (a *Agent) requestMessages(start int) []chat.Message {
-	if !a.Provider.Capabilities().CurrentThinkingOnly {
+	dropThinking := a.Provider.Capabilities().CurrentThinkingOnly
+	if !dropThinking && len(a.trimmed) == 0 {
 		return a.Messages
 	}
 	out := make([]chat.Message, 0, len(a.Messages))
 	for i, m := range a.Messages {
-		if i >= start || m.Role != chat.RoleAssistant {
+		dropHere := dropThinking && i < start && m.Role == chat.RoleAssistant
+		if !dropHere && !a.hasTrimmed(m) {
 			out = append(out, m)
 			continue
 		}
+		signed := hasSignedBlocks(m)
 		kept := m
 		kept.Blocks = make([]chat.Block, 0, len(m.Blocks))
 		for _, b := range m.Blocks {
-			if _, ok := b.(chat.Thinking); !ok {
+			switch b := b.(type) {
+			case chat.Thinking:
+				if !dropHere {
+					kept.Blocks = append(kept.Blocks, b)
+				}
+			case chat.ToolResult:
+				if a.trimmed[b.ID] {
+					b.Content = trimmedResult
+				}
+				kept.Blocks = append(kept.Blocks, b)
+			case chat.ToolUse:
+				if a.trimmed[b.ID] && !signed {
+					b.Input = shortenInput(b.Input)
+				}
+				kept.Blocks = append(kept.Blocks, b)
+			default:
 				kept.Blocks = append(kept.Blocks, b)
 			}
 		}
@@ -110,6 +129,26 @@ func (a *Agent) requestMessages(start int) []chat.Message {
 		}
 	}
 	return out
+}
+
+// hasTrimmed reports whether m holds a tool call or result that has been trimmed.
+func (a *Agent) hasTrimmed(m chat.Message) bool {
+	if len(a.trimmed) == 0 {
+		return false
+	}
+	for _, b := range m.Blocks {
+		switch b := b.(type) {
+		case chat.ToolUse:
+			if a.trimmed[b.ID] {
+				return true
+			}
+		case chat.ToolResult:
+			if a.trimmed[b.ID] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // currentTurnStart returns the index of the user's last message: the last user message with text, as
