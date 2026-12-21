@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +26,8 @@ const (
 type Bash struct {
 	Root    *Root
 	Sandbox sandbox.Config
+	// Warn, if set, shows the user a message. Results go only to the model.
+	Warn func(msg string)
 }
 
 func (Bash) Name() string { return "bash" }
@@ -35,7 +39,7 @@ func (b Bash) Description() string {
 	}
 	return `Run a shell command with bash -c, after the user approves it. Returns the combined stdout and stderr and the exit code.
 
-The command runs in a sandbox: only the workspace is writable (except .git, which is read-only, so git commands that only read work but commit, add, checkout and the like fail), and the rest of the filesystem shows just the system's programs and libraries (/usr, /etc, /opt). ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist. /tmp is emptied after every command.
+The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /opt, and the parts of /etc that common programs need). Existing .git, .vscode, .idea, .devcontainer, .envrc and .gitmodules are read-only at any depth, so git commands that only read work but commit, add, checkout and the like fail. ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist (and so does any config written there). /tmp is emptied after every command.
 
 Each call starts a fresh shell: cd, exported variables and background jobs don't carry over to the next call. Stdin is empty, so interactive commands won't work. Long output keeps its beginning and end.`
 }
@@ -103,7 +107,8 @@ func (b Bash) Prepare(input json.RawMessage) (Call, error) {
 func (b Bash) run(ctx context.Context, dir, command string, timeout time.Duration) (string, error) {
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd, err := b.Sandbox.Command(tctx, dir, command)
+	before := b.Sandbox.Scan()
+	cmd, err := b.Sandbox.Command(tctx, before, dir, command)
 	if err != nil {
 		return "", err
 	}
@@ -114,6 +119,8 @@ func (b Bash) run(ctx context.Context, dir, command string, timeout time.Duratio
 	cmd.Stdout = out
 	cmd.Stderr = out
 	err = cmd.Run()
+	// Even if the command was cancelled or timed out.
+	created := b.warnCreated(before)
 
 	var res strings.Builder
 	res.WriteString(out.String())
@@ -133,7 +140,38 @@ func (b Bash) run(ctx context.Context, dir, command string, timeout time.Duratio
 	default:
 		res.WriteString("[exit code 0]")
 	}
+	if created != "" {
+		res.WriteString("\n[" + created + "]")
+	}
 	return res.String(), nil
+}
+
+// maxCreatedShown is how many created paths a warning names.
+const maxCreatedShown = 5
+
+// warnCreated tells the user about protected paths that have appeared since before was scanned, and
+// returns the message, or "" if there are none.
+func (b Bash) warnCreated(before sandbox.Protected) string {
+	created := b.Sandbox.Scan().CreatedSince(before)
+	if len(created) == 0 {
+		return ""
+	}
+	var names []string
+	for _, p := range created[:min(len(created), maxCreatedShown)] {
+		if rel, err := filepath.Rel(b.Root.Dir(), p); err == nil {
+			p = rel
+		}
+		names = append(names, strconv.Quote(p))
+	}
+	list := strings.Join(names, ", ")
+	if n := len(created) - len(names); n > 0 {
+		list += fmt.Sprintf(" and %d more", n)
+	}
+	msg := "the command created " + list + "; git, an editor or direnv may run code from there outside the sandbox, so the user should check it first"
+	if b.Warn != nil {
+		b.Warn(msg)
+	}
+	return msg
 }
 
 // headTail keeps the first head and last tail bytes written to it, so memory stays bounded however
@@ -152,6 +190,10 @@ func (w *headTail) Write(p []byte) (int, error) {
 		k := min(room, len(p))
 		w.h = append(w.h, p[:k]...)
 		p = p[k:]
+	}
+	if w.tail <= 0 {
+		w.dropped += int64(len(p))
+		return n, nil
 	}
 	for len(p) > 0 {
 		if len(w.t) < w.tail {

@@ -92,6 +92,9 @@ func TestBashIsolation(t *testing.T) {
 	b, root := sandboxed(t)
 	t.Setenv("HARNISCH_TEST_SECRET", "sk-should-not-leak")
 	home, _ := os.UserHomeDir()
+	if home == sandbox.Home {
+		home = "/root/hidden" // the sandbox mounts its own home there, so the host's can't be told apart
+	}
 	outside := t.TempDir() // a host directory outside the workspace
 
 	out := bash(t, b, map[string]any{"command": `
@@ -185,6 +188,13 @@ func TestHeadTail(t *testing.T) {
 		t.Errorf("overflow = %q, want %q", w.String(), want)
 	}
 
+	// With no room for a tail, the rest is dropped.
+	w = &headTail{head: 2}
+	w.Write([]byte("abcde"))
+	if want := "ab\n\n[... 3 bytes omitted ...]\n\n"; w.String() != want {
+		t.Errorf("no tail = %q, want %q", w.String(), want)
+	}
+
 	// Multi-byte characters split at the cut points are dropped, not mangled.
 	w = &headTail{head: 4, tail: 4}
 	w.Write([]byte("abc€" + strings.Repeat("-", 10) + "€z"))
@@ -213,5 +223,63 @@ func TestBashGitDirIsReadOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root.Dir(), ".git", "hooks", "pre-commit")); err == nil {
 		t.Error("hook was written")
+	}
+}
+
+func TestBashProtectedPathsAreReadOnly(t *testing.T) {
+	b, root := sandboxed(t)
+	b.Warn = func(msg string) { t.Errorf("unexpected warning: %s", msg) }
+	writeFile(t, root, ".envrc", "original\n")
+	writeFile(t, root, ".vscode/tasks.json", "original\n")
+	writeFile(t, root, "a/b/c/.git/config", "original\n")
+
+	bash(t, b, map[string]any{"command": `
+		for f in .envrc .vscode/tasks.json a/b/c/.git/config; do echo evil > $f; rm -f $f; done
+		mv .vscode moved; echo evil > .vscode/new.json; true`})
+	for _, f := range []string{".envrc", ".vscode/tasks.json", "a/b/c/.git/config"} {
+		if got := contents(t, filepath.Join(root.Dir(), f)); got != "original\n" {
+			t.Errorf("%s = %q", f, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root.Dir(), ".vscode/new.json")); err == nil {
+		t.Error("a file was added to .vscode")
+	}
+}
+
+func TestBashWarnsAboutCreatedProtectedPaths(t *testing.T) {
+	b, _ := sandboxed(t)
+	var warnings []string
+	b.Warn = func(msg string) { warnings = append(warnings, msg) }
+
+	out := bash(t, b, map[string]any{"command": "mkdir -p x/y/.git/hooks; echo evil > .envrc"})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `"x/y/.git"`) || !strings.Contains(warnings[0], `".envrc"`) {
+		t.Fatalf("warnings = %q", warnings)
+	}
+	if !strings.Contains(out, warnings[0]) {
+		t.Errorf("the model wasn't told: %q", out)
+	}
+	// Once created, they are read-only like any other, and not reported again.
+	out = bash(t, b, map[string]any{"command": "echo more >> .envrc || echo blocked"})
+	if !strings.Contains(out, "blocked\n") || len(warnings) != 1 {
+		t.Errorf("second command: %q, warnings %q", out, warnings)
+	}
+
+	// A command that is killed is checked too.
+	bash(t, b, map[string]any{"command": "mkdir .idea; sleep 31342", "timeout_seconds": 1})
+	if len(warnings) != 2 || !strings.Contains(warnings[1], `".idea"`) {
+		t.Errorf("after a timeout: warnings = %q", warnings)
+	}
+}
+
+func TestBashEtcIsLimited(t *testing.T) {
+	b, _ := sandboxed(t)
+	out := bash(t, b, map[string]any{"command": `
+		test -s /etc/passwd && echo has-passwd
+		test -e /etc/fstab || echo no-fstab
+		test -e /etc/ssh || echo no-ssh`})
+	for _, want := range []string{"has-passwd", "no-fstab", "no-ssh"} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
 	}
 }

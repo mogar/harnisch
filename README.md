@@ -84,16 +84,23 @@ The `bash` tool runs commands inside a [bubblewrap](https://github.com/container
 sandbox (`apt install bubblewrap`). Every command asks for approval and shows the exact command;
 there is no session or saved grant for commands. In the sandbox:
 
-* only the workspace is writable; `/usr`, `/etc` and `/opt` are read-only and nothing else exists
-  (your home directory, other disks, and `/run` sockets such as ssh-agent are invisible)
-* `.git` directories (the workspace's own and those one level down) are read-only, so a command can't
-  plant hooks or config that git would later run outside the sandbox. Git commands that only read
-  (`status`, `diff`, `log`) work; `commit`, `add`, `checkout` and the like fail
+* only the workspace is writable; `/usr`, `/opt` and the parts of `/etc` that common programs need
+  (`etcPaths` in [internal/sandbox/sandbox.go](internal/sandbox/sandbox.go); add to it if a tool misses
+  its config) are read-only, and nothing else exists (your home directory, other disks, and `/run` sockets such as ssh-agent are invisible)
+* the protected paths listed under Permissions (`.git/`, `.vscode/`, `.envrc`, ...) are read-only at
+  any depth, so a command can't change hooks, tasks or config that would later run outside the
+  sandbox. Git commands that only read (`status`, `diff`, `log`) work; `commit`, `add`, `checkout` and
+  the like fail. A directory holding one of these can't be deleted by a command either
+* a command can still create a protected path that didn't exist (e.g. with `git init`). The harness
+  prints a warning naming it when the command ends: check it before running git, direnv or an editor
+  there. It is read-only for later commands
 * no network unless started with `-sandbox-net`
 * the environment is cleared, so API keys don't leak into commands
 * it can't see or signal other processes, gain privileges, or type into your terminal
 * `HOME` is a per-workspace directory under `~/.cache/harnisch/sandbox/`, kept between commands so
-  build caches persist; `/tmp` is fresh each time
+  build caches persist; `/tmp` is fresh each time. Config a command writes to `HOME` (`.gitconfig`,
+  `.npmrc`, ...) persists too, so one command can affect later ones, though only inside the sandbox.
+  Delete the directory to start clean
 * commands time out (2 minutes by default, 10 at most), and Ctrl-C or a timeout kills everything
   the command started
 
@@ -103,10 +110,9 @@ never falls back to running unsandboxed. `-no-bash` turns it off.
 Not yet limited: CPU, memory and process count. A runaway command can still use the whole machine
 until it times out.
 
-Not yet covered inside the sandbox: other paths that tools run code from (`.vscode/`, `.envrc`,
-`Makefile`, ...) stay writable by commands, and a `.git` directory deeper than one level, or one a
-command creates, is writable. The file tools still ask before every write to the protected paths
-listed under Permissions.
+Not covered inside the sandbox: ordinary project files that you or your tools run (`Makefile`,
+`package.json` scripts, ...) stay writable by commands, and protected paths inside `node_modules/` are
+neither read-only nor reported.
 
 ## Models Providers Supported
 

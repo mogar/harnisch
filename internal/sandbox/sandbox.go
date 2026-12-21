@@ -2,9 +2,10 @@
 //
 // The container sees:
 //
-//	/usr, /etc, /opt      read-only (the system's programs and libraries)
+//	/usr, /opt            read-only (the system's programs and libraries)
+//	/etc                  read-only, and only the files common programs need (etcPaths)
 //	the workspace         read-write, at its real path
-//	  its .git dirs       read-only (at the top of the workspace and one level down)
+//	  protected paths     read-only (.git, .vscode, .envrc, ...; see Protected)
 //	/home/sandbox         read-write, persistent per workspace (HOME; build caches live here)
 //	/tmp                  an empty tmpfs, discarded after each command
 //	/proc, /dev           private instances
@@ -15,9 +16,11 @@
 // in the harness's environment never reach the command. The process can't gain privileges (bwrap sets
 // no_new_privs), and runs in a new session so it can't inject keystrokes into the terminal.
 //
-// Git metadata is read-only because git runs code from it outside the sandbox: hooks, and commands named
-// in its config (core.hooksPath, core.fsmonitor, filter drivers). A writable .git would let a sandboxed
-// command plant code that runs the next time the user runs git. Git commands that only read work.
+// Protected paths are read-only because other programs run code from them outside the sandbox: git runs
+// hooks and commands named in its config, editors run workspace tasks, direnv runs .envrc. If they were
+// writable, a sandboxed command could plant code that runs the next time the user does something
+// ordinary. Git commands that only read work. A command can still create a protected path that didn't
+// exist; the caller finds those by comparing scans (Protected.CreatedSince).
 //
 // When the command's first process exits or bwrap is killed, the kernel kills everything left in the
 // container's PID namespace, so background jobs can't outlive the command.
@@ -60,31 +63,25 @@ func HomeFor(workspace string) (string, error) {
 	return filepath.Join(dir, "harnisch", "sandbox", hex.EncodeToString(sum[:8])), nil
 }
 
-// GitDirs returns the git directories that are mounted read-only: the workspace's own and those of
-// repositories one level below it. A .git file (a worktree or submodule) points elsewhere; if that is
-// inside the workspace it is one of these, and otherwise it isn't mounted at all.
-func (c Config) GitDirs() []string {
-	var dirs []string
-	add := func(dir string) {
-		p := filepath.Join(dir, ".git")
-		if info, err := os.Lstat(p); err == nil && info.IsDir() {
-			dirs = append(dirs, p)
-		}
-	}
-	add(c.Workspace)
-	entries, _ := os.ReadDir(c.Workspace)
-	for _, e := range entries {
-		if e.IsDir() && e.Name() != ".git" {
-			add(filepath.Join(c.Workspace, e.Name()))
-		}
-	}
-	return dirs
+// etcPaths are the parts of /etc that common programs need, as glob patterns. The rest stays out: it
+// describes this machine and its services, and whatever a command prints is sent to the model provider.
+var etcPaths = []string{
+	// Users, name lookup and time.
+	"passwd", "group", "nsswitch.conf", "hosts", "host.conf", "gai.conf", "resolv.conf", "services",
+	"protocols", "localtime", "timezone",
+	// Shared libraries, and the links that pick between versions of a program.
+	"ld.so.*", "alternatives",
+	// TLS certificates and settings.
+	"ssl", "pki", "ca-certificates", "ca-certificates.conf", "crypto-policies",
+	// Settings that tools and language runtimes read.
+	"gitconfig", "python3*", "java*", "maven", "perl", "fonts", "mime.types", "terminfo", "locale.alias",
+	"os-release", "lsb-release", "debian_version",
 }
 
 // Args returns the bwrap arguments that run script with bash in dir, which must be inside the
-// workspace. Mount order matters: later mounts go on top of earlier ones, so the workspace is bound
-// after /tmp and /home in case it lies under them, and its git directories after it.
-func (c Config) Args(dir, script string) []string {
+// workspace, with the paths in prot read-only. Mount order matters: later mounts go on top of earlier ones, so the workspace is bound
+// after /tmp and /home in case it lies under them, and its protected paths after it.
+func (c Config) Args(prot Protected, dir, script string) []string {
 	args := []string{
 		"--unshare-all", // user, pid, ipc, uts, cgroup and network namespaces
 		"--die-with-parent",
@@ -95,14 +92,19 @@ func (c Config) Args(dir, script string) []string {
 		"--symlink", "usr/sbin", "/sbin",
 		"--symlink", "usr/lib", "/lib",
 		"--symlink", "usr/lib64", "/lib64",
-		"--ro-bind", "/etc", "/etc",
 		"--ro-bind-try", "/opt", "/opt",
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
 	}
+	for _, pattern := range etcPaths {
+		matches, _ := filepath.Glob(filepath.Join("/etc", pattern))
+		for _, m := range matches {
+			args = append(args, "--ro-bind-try", m, m) // follows symlinks, such as resolv.conf's
+		}
+	}
 	if c.Network {
-		// /etc/resolv.conf is often a symlink into /run, which is otherwise absent.
+		// Name lookup may go through systemd-resolved's socket; /run is otherwise absent.
 		args = append(args, "--share-net",
 			"--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve")
 	}
@@ -110,8 +112,8 @@ func (c Config) Args(dir, script string) []string {
 		"--bind", c.HomeDir, Home,
 		"--bind", c.Workspace, c.Workspace,
 	)
-	for _, g := range c.GitDirs() {
-		args = append(args, "--ro-bind", g, g)
+	for _, p := range prot.Mounts() {
+		args = append(args, "--ro-bind", p, p)
 	}
 	args = append(args,
 		"--chdir", dir,
@@ -127,9 +129,9 @@ func (c Config) Args(dir, script string) []string {
 	return args
 }
 
-// Command builds the command that runs script in dir inside the sandbox. Its stdin is empty. When ctx
-// is cancelled the whole container is killed.
-func (c Config) Command(ctx context.Context, dir, script string) (*exec.Cmd, error) {
+// Command builds the command that runs script in dir inside the sandbox. prot is a fresh Scan. Its stdin
+// is empty. When ctx is cancelled the whole container is killed.
+func (c Config) Command(ctx context.Context, prot Protected, dir, script string) (*exec.Cmd, error) {
 	bwrap := c.Bwrap
 	if bwrap == "" {
 		var err error
@@ -140,7 +142,7 @@ func (c Config) Command(ctx context.Context, dir, script string) (*exec.Cmd, err
 	if err := os.MkdirAll(c.HomeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating sandbox home: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, bwrap, c.Args(dir, script)...)
+	cmd := exec.CommandContext(ctx, bwrap, c.Args(prot, dir, script)...)
 	// Own process group, so a Ctrl-C at the terminal reaches the harness (which cancels ctx) rather than
 	// the command directly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -155,7 +157,7 @@ func (c Config) Command(ctx context.Context, dir, script string) (*exec.Cmd, err
 func (c Config) Check(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd, err := c.Command(ctx, c.Workspace, "true")
+	cmd, err := c.Command(ctx, c.Scan(), c.Workspace, "true")
 	if err != nil {
 		return err
 	}

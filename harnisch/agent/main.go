@@ -220,7 +220,9 @@ func run() error {
 		if err := cfg.Check(ctx); err != nil {
 			bashNote = fmt.Sprintf("bash tool disabled: %v", err)
 		} else {
-			tools = append(tools, tool.Bash{Root: root, Sandbox: cfg})
+			tools = append(tools, tool.Bash{Root: root, Sandbox: cfg, Warn: func(msg string) {
+				fmt.Printf("[warning: %s]\n", termsafe.Text(msg))
+			}})
 			bashNote = "bash commands run sandboxed, without network access."
 			if *sandboxNet {
 				bashNote = "bash commands run sandboxed, WITH network access."

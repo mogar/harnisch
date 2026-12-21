@@ -210,6 +210,13 @@ type Usage struct {
 	CacheReadTokens, CacheWriteTokens int
 }
 
+// timestamp is the current time as stored in sessions. SQLite's clock stops at milliseconds, which two
+// quick updates can share, leaving their order unknown. The fixed width keeps text order the same as
+// time order; rows written with SQLite's default sort correctly among these, to the millisecond.
+func timestamp() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
 // Create starts a new, empty session for a project and returns its ID.
 func (s *Store) Create(ctx context.Context, projectRoot string) (string, error) {
 	var b [8]byte
@@ -217,7 +224,10 @@ func (s *Store) Create(ctx context.Context, projectRoot string) (string, error) 
 		return "", err
 	}
 	id := hex.EncodeToString(b[:])
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO sessions (id, project_root) VALUES (?, ?)`, id, projectRoot); err != nil {
+	now := timestamp()
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions (id, project_root, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+		id, projectRoot, now, now); err != nil {
 		return "", fmt.Errorf("creating session: %w", err)
 	}
 	return id, nil
@@ -274,8 +284,8 @@ func (s *Store) Append(ctx context.Context, sessionID string, firstSeq int, msgs
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE sessions SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
-		title, sessionID); err != nil {
+		UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`,
+		title, timestamp(), sessionID); err != nil {
 		return fmt.Errorf("updating session: %w", err)
 	}
 	return tx.Commit()
