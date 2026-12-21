@@ -133,8 +133,10 @@ func TestEditKeepsSeenLinesOfLargeFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "910: new A") || !strings.HasPrefix(out, "890: ") {
-		t.Errorf("response doesn't show the edit: %q", out[:80])
+	// The change covers new lines 910-912 (912 is the rest of the line edited), so 905-917 are shown.
+	if !strings.Contains(out, "\n905: line 905 ") || !strings.Contains(out, "910: new A\n911: new B\n912: line 910 ") ||
+		!strings.Contains(out, "\n917: line 915 ") || strings.Contains(out, "904: ") || strings.Contains(out, "918: ") {
+		t.Errorf("response doesn't show just the edit and its context:\n%s", out)
 	}
 	// Old line 949 is now line 951, and still counts as read.
 	if _, err := runTool(t, FindReplaceInFile{Root: root}, mustJSON(t, map[string]any{

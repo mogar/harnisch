@@ -17,8 +17,6 @@ import (
 const (
 	defaultBashTimeout = 2 * time.Minute
 	maxBashTimeout     = 10 * time.Minute
-	bashHeadBytes      = 8 * 1024
-	bashTailBytes      = MaxResultBytes - bashHeadBytes - 512 // room for the notes we append
 )
 
 // Bash runs a shell command in the sandbox. Every call asks for approval: what a command does can't be
@@ -109,7 +107,10 @@ func (b Bash) run(ctx context.Context, dir, command string, timeout time.Duratio
 	if err != nil {
 		return "", err
 	}
-	out := &headTail{head: bashHeadBytes, tail: bashTailBytes}
+	// Keep a quarter of the room for the start of the output (what ran, early errors) and the rest for
+	// the end (the summary, the final error).
+	budget := b.Root.budget()
+	out := &headTail{head: budget / 4, tail: budget - budget/4}
 	cmd.Stdout = out
 	cmd.Stderr = out
 	err = cmd.Run()

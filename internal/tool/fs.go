@@ -25,8 +25,9 @@ import (
 // refuse to touch lines the model hasn't seen or a file that changed after it was read. Use one Root per
 // session.
 type Root struct {
-	dir  string
-	seen seenFiles
+	dir         string
+	seen        seenFiles
+	resultLimit int // see SetResultLimit
 }
 
 func NewRoot(dir string) (*Root, error) {
@@ -44,6 +45,25 @@ func NewRoot(dir string) (*Root, error) {
 
 func (r *Root) Dir() string {
 	return r.dir
+}
+
+// SetResultLimit sets the most bytes the tools using this Root return in one result (see ResultLimit);
+// 0 means MaxResultBytes. Set it before the tools are used.
+func (r *Root) SetResultLimit(n int) {
+	r.resultLimit = n
+}
+
+// ResultLimit returns the most bytes a tool result may hold.
+func (r *Root) ResultLimit() int {
+	if r.resultLimit <= 0 {
+		return MaxResultBytes
+	}
+	return r.resultLimit
+}
+
+// budget is the most a tool's own output may take, leaving room for its notes within the result limit.
+func (r *Root) budget() int {
+	return r.ResultLimit() - 512
 }
 
 // ResolvePath returns the absolute, symlink-resolved form of path, which may be relative to the root.
@@ -229,14 +249,11 @@ func splitLines(text string) []string {
 	return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 }
 
-// readBudget is the most a file tool returns, leaving room for its notes within MaxResultBytes.
-const readBudget = MaxResultBytes - 512
-
 // render numbers lines of text starting at line from, up to limit lines (0: no limit), stopping
-// before the result would exceed readBudget. It returns the result and the lines shown, from-to;
+// before the result would exceed budget bytes. It returns the result and the lines shown, from-to;
 // to < from if no whole line could be shown. When the result isn't the whole file it says which lines
 // it holds and how to read on.
-func render(text string, from, limit int) (out string, shownFrom, shownTo int) {
+func render(text string, from, limit, budget int) (out string, shownFrom, shownTo int) {
 	lines := splitLines(text)
 	n := len(lines)
 	if n == 0 {
@@ -250,10 +267,10 @@ func render(text string, from, limit int) (out string, shownFrom, shownTo int) {
 	last := from - 1
 	for i := from; i <= end; i++ {
 		line := fmt.Sprintf("%d: %s\n", i, lines[i-1])
-		if b.Len()+len(line) > readBudget {
+		if b.Len()+len(line) > budget {
 			if i == from {
 				// A single line longer than the budget (e.g. minified code): show its start only.
-				cut := readBudget
+				cut := budget
 				for cut > 0 && !utf8.RuneStart(line[cut]) {
 					cut--
 				}
@@ -274,6 +291,48 @@ func render(text string, from, limit int) (out string, shownFrom, shownTo int) {
 		out += "]"
 	}
 	return out, from, last
+}
+
+// editContext is how many unchanged lines an edit's result shows on each side of a change.
+const editContext = 5
+
+// renderEdits shows the lines of the edited text around each change, numbered, within budget bytes.
+// spans are the changes as replaceText reports them, in the old text's line numbers. It returns the
+// result and the lines it shows.
+func renderEdits(text string, spans []editSpan, budget int) (string, []lineRange) {
+	lines := splitLines(text)
+	n := len(lines)
+	if n == 0 {
+		return "(the file is now empty)", nil
+	}
+	// Map each change to the new text, widened by the context and merged where they meet.
+	var windows []lineRange
+	shift := 0
+	for _, sp := range spans {
+		from := sp.from + shift
+		to := max(sp.to+shift+sp.delta, from) // a deletion leaves no lines; show where it was
+		shift += sp.delta
+		windows = addRange(windows, max(1, from-editContext), min(n, to+editContext))
+	}
+
+	var b strings.Builder
+	var shown []lineRange
+	for wi, w := range windows {
+		if wi > 0 {
+			b.WriteString("...\n")
+		}
+		for i := w.from; i <= w.to; i++ {
+			line := fmt.Sprintf("%d: %s\n", i, lines[i-1])
+			if b.Len()+len(line) > budget {
+				fmt.Fprintf(&b, "\n[the rest of the changes, from line %d, aren't shown; call read_file with offset=%d to see them]",
+					i, i)
+				return b.String(), shown
+			}
+			b.WriteString(line)
+			shown = addRange(shown, i, i)
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n"), shown
 }
 
 // Read File Tool
@@ -336,7 +395,7 @@ func (rf ReadFile) Prepare(input json.RawMessage) (Call, error) {
 		if n := len(splitLines(string(data))); from > max(n, 1) {
 			return "", fmt.Errorf("offset %d is past the end of the file, which has %d lines", from, n)
 		}
-		out, shownFrom, shownTo := render(string(data), from, params.Limit)
+		out, shownFrom, shownTo := render(string(data), from, params.Limit, rf.Root.budget())
 		rf.Root.markSeen(resolvedPath, data, shownFrom, shownTo)
 		return out, nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
@@ -402,7 +461,7 @@ func (ld ListDir) Prepare(input json.RawMessage) (Call, error) {
 		if len(names) == 0 {
 			return "(empty directory)", nil
 		}
-		return Truncate(strings.Join(names, "\n")), nil
+		return Truncate(strings.Join(names, "\n"), ld.Root.ResultLimit()), nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
 }
 
@@ -419,8 +478,8 @@ func (FindReplaceInFile) Description() string {
 		"read_file first. old_text must match the file exactly, including whitespace and indentation (do not " +
 		"include the line-number prefixes from read_file), and must occur exactly once unless replace_all is " +
 		"true. Include enough surrounding lines to make the match unique. Only lines that have been read can be " +
-		"changed. Returns the new contents of the file with 1-based line numbers prefixed (for a large file, the " +
-		"part from just before the first change)."
+		"changed. Returns the changed lines and a few lines around them, prefixed with their 1-based line numbers " +
+		"in the edited file, so there's no need to read the file again."
 }
 
 func (FindReplaceInFile) Schema() json.RawMessage {
@@ -488,14 +547,20 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 		if err := writeAtomic(resolvedPath, []byte(newData)); err != nil {
 			return "", fmt.Errorf("failed to write file: %w", err)
 		}
-		// Unchanged lines the model saw before are still known to it, at their new positions.
+		// Unchanged lines the model saw before are still known to it, at their new positions, and so are
+		// the lines shown around the changes.
 		seen := shiftSeen(fr.Root.seenLines(resolvedPath), spans)
-		out, shownFrom, shownTo := render(newData, 1, 0)
-		if shownTo < len(splitLines(newData)) {
-			out, shownFrom, shownTo = render(newData, max(1, spans[0].from-20), 0)
+		snippet, shown := renderEdits(newData, spans, fr.Root.budget())
+		for _, r := range shown {
+			seen = addRange(seen, r.from, r.to)
 		}
-		fr.Root.setSeen(resolvedPath, []byte(newData), addRange(seen, shownFrom, shownTo))
-		return out, nil
+		fr.Root.setSeen(resolvedPath, []byte(newData), seen)
+		changes := "1 change"
+		if len(spans) > 1 {
+			changes = fmt.Sprintf("%d changes", len(spans))
+		}
+		return fmt.Sprintf("Edited %s (%s); it now has %d lines. The changed lines, with up to %d lines around each:\n%s",
+			params.Path, changes, len(splitLines(newData)), editContext, snippet), nil
 	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
 }
 
@@ -788,7 +853,7 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 		if len(matches) == 0 {
 			return "(no matches found)", nil
 		}
-		return Truncate(strings.Join(matches, "\n")) + note, nil
+		return Truncate(strings.Join(matches, "\n"), g.Root.budget()) + note, nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
 }
 
@@ -823,7 +888,8 @@ func (CreateFile) Name() string {
 
 func (CreateFile) Description() string {
 	return "Create a file at the given path, optionally with provided string contents. To overwrite an " +
-		"existing file it must have been read with read_file first; prefer find_replace_in_file for edits."
+		"existing file it must have been read with read_file first; prefer find_replace_in_file for edits. Returns " +
+		"the number of lines written."
 }
 
 func (CreateFile) Schema() json.RawMessage {
@@ -863,8 +929,9 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 		}
 		// Overwriting is an edit of every line, so the model must have seen the whole file as it is now.
 		existing, err := os.ReadFile(resolvedPath)
+		overwrite := err == nil
 		switch {
-		case err == nil:
+		case overwrite:
 			if err := cf.Root.checkFresh(resolvedPath, existing); err != nil {
 				return "", fmt.Errorf("file already exists: %w", err)
 			}
@@ -879,8 +946,10 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 		}
 		// The model wrote every line, so it knows them all.
 		cf.Root.setSeen(resolvedPath, []byte(params.Contents), addRange(nil, 1, len(splitLines(params.Contents))))
-		// Format with line numbers for consistency with other file tools.
-		out, _, _ := render(params.Contents, 1, 0)
-		return out, nil
+		verb := "Created"
+		if overwrite {
+			verb = "Overwrote"
+		}
+		return fmt.Sprintf("%s %s (%d lines).", verb, params.Path, len(splitLines(params.Contents))), nil
 	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
 }

@@ -4,7 +4,6 @@
 
 * multi-line support in input
 * on maxTurns expiration, request to continue instead of stopping
-* on successful edit, provide only a snippet around the change instead of the whole file
 * print bash output in real time
 
 ## Future Features
@@ -165,6 +164,17 @@ fresh session.
 The estimate converts the request's bytes to tokens at the rate the provider's last report showed. The
 first request of a run uses a cautious guess of 3 bytes per token, so a resumed long session may be
 refused when it would just fit; reports that look like they left out cached tokens are ignored.
+
+To make the window last:
+
+- Each tool result is capped at about a tenth of the window (between 4 KB and 32 KB; about 10 KB with
+  the Ollama defaults). `read_file` pages a large file within that cap, and bash keeps the start and
+  end of long output.
+- An edit returns only the changed lines with 5 lines on each side, and `create_file` returns just
+  the line count. The lines an edit shows count as read, so the model can go on editing them.
+- For Ollama, thinking from earlier turns isn't sent back; only the current turn's is. The stored
+  session keeps all of it. (Anthropic keeps it, since removing it would break the prompt cache.)
+- The system prompt asks the model to use `grep` and partial reads rather than reading whole files.
 
 ## Contributing
 

@@ -57,8 +57,10 @@ type Agent struct {
 	Permissions Authorizer // nil denies every tool call
 	System      string
 	MaxTurns    int
-	Recorder    Recorder // nil keeps the session in memory only
-	Auditor     Auditor  // nil keeps no audit log
+	// MaxResultBytes caps each tool result (see tool.ResultLimit); 0 means tool.MaxResultBytes.
+	MaxResultBytes int
+	Recorder       Recorder // nil keeps the session in memory only
+	Auditor        Auditor  // nil keeps no audit log
 
 	Messages []chat.Message
 	Usage    provider.Usage // accumulated across the session
@@ -207,14 +209,15 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 
 	specs := a.toolSpecs()
 	// A request that doesn't fit would fail, or worse, be silently cut short by the provider.
-	reqBytes := requestBytes(a.System, specs, a.Messages)
+	msgs := a.requestMessages(currentTurnStart(a.Messages))
+	reqBytes := requestBytes(a.System, specs, msgs)
 	if err := a.checkFits(reqBytes); err != nil {
 		return msg, stop, err
 	}
 
 	events, err := a.Provider.Stream(ctx, provider.Request{
 		System:   a.System,
-		Messages: a.Messages,
+		Messages: msgs,
 		Tools:    specs,
 	})
 	if err != nil {
@@ -318,7 +321,7 @@ func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (
 	return chat.ToolResult{
 		ID:      call.ID,
 		Name:    call.Name,
-		Content: tool.Truncate(result),
+		Content: tool.Truncate(result, a.MaxResultBytes),
 	}, nil
 }
 

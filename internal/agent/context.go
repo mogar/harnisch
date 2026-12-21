@@ -85,6 +85,49 @@ func messageBytes(m chat.Message) int {
 	return n
 }
 
+// requestMessages returns the history as a request carries it when the current turn starts at message
+// start. For a provider whose model uses thinking only from the current turn, earlier thinking is left
+// out; the stored history keeps it.
+func (a *Agent) requestMessages(start int) []chat.Message {
+	if !a.Provider.Capabilities().CurrentThinkingOnly {
+		return a.Messages
+	}
+	out := make([]chat.Message, 0, len(a.Messages))
+	for i, m := range a.Messages {
+		if i >= start || m.Role != chat.RoleAssistant {
+			out = append(out, m)
+			continue
+		}
+		kept := m
+		kept.Blocks = make([]chat.Block, 0, len(m.Blocks))
+		for _, b := range m.Blocks {
+			if _, ok := b.(chat.Thinking); !ok {
+				kept.Blocks = append(kept.Blocks, b)
+			}
+		}
+		if len(kept.Blocks) > 0 { // a response that was only thinking leaves nothing to send
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
+// currentTurnStart returns the index of the user's last message: the last user message with text, as
+// opposed to one carrying only tool results. With none, the whole history is the current turn.
+func currentTurnStart(msgs []chat.Message) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != chat.RoleUser {
+			continue
+		}
+		for _, b := range msgs[i].Blocks {
+			if _, ok := b.(chat.Text); ok {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
 // ContextUse is how full the model's context window is.
 type ContextUse struct {
 	Tokens int // the approximate size of the conversation so far, as the next request would carry it
@@ -106,10 +149,11 @@ func kilo(n int) string {
 	return fmt.Sprintf("%.1fk", float64(n)/1000)
 }
 
-// ContextUse estimates how much of the context window the conversation fills.
+// ContextUse estimates how much of the context window the conversation fills. It is meant for between
+// turns, so the next request starts a new turn and all the thinking so far counts as earlier.
 func (a *Agent) ContextUse() ContextUse {
 	return ContextUse{
-		Tokens: a.meter.estimate(requestBytes(a.System, a.toolSpecs(), a.Messages)),
+		Tokens: a.meter.estimate(requestBytes(a.System, a.toolSpecs(), a.requestMessages(len(a.Messages)))),
 		Limit:  a.Provider.Capabilities().MaxInputTokens,
 	}
 }

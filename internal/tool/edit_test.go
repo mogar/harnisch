@@ -276,7 +276,7 @@ func TestGrepSkipsUnreadable(t *testing.T) {
 func TestTruncateRuneBoundary(t *testing.T) {
 	// Put a 3-byte rune across the cut point.
 	s := strings.Repeat("a", MaxResultBytes-1) + "€" + "tail"
-	got := Truncate(s)
+	got := Truncate(s, 0)
 	body := got[:strings.Index(got, "\n\n[truncated")]
 	if !utf8.ValidString(body) {
 		t.Fatalf("truncated output is not valid UTF-8")
@@ -286,7 +286,7 @@ func TestTruncateRuneBoundary(t *testing.T) {
 	}
 
 	exact := strings.Repeat("a", MaxResultBytes)
-	if Truncate(exact) != exact {
+	if Truncate(exact, 0) != exact {
 		t.Errorf("result of exactly MaxResultBytes was truncated")
 	}
 }

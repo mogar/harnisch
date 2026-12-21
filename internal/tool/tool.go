@@ -16,6 +16,20 @@ import (
 // This is to prevent tools from returning excessively large results that could overwhelm the system (or bill).
 const MaxResultBytes = 32 * 1024 // 32 KB
 
+// minResultBytes is the least ResultLimit allows, so a small window still leaves tools usable.
+const minResultBytes = 4 * 1024
+
+// ResultLimit is the most bytes a tool result should hold for a model whose requests may hold
+// maxInputTokens tokens: about a tenth of the window, between minResultBytes and MaxResultBytes. One
+// result then can't crowd out the conversation. 0 (unknown) gives MaxResultBytes.
+func ResultLimit(maxInputTokens int) int {
+	if maxInputTokens <= 0 {
+		return MaxResultBytes
+	}
+	const bytesPerToken = 4 // about right for code; the limit needn't be exact
+	return min(max(maxInputTokens/10*bytesPerToken, minResultBytes), MaxResultBytes)
+}
+
 // Tool runs in two phases so permission checks see exactly what will execute. Prepare parses and
 // validates the input and resolves any paths, without side effects; the returned Call reports what it
 // will touch and runs against those same resolved values.
@@ -88,13 +102,16 @@ func (r *Registry) All() []Tool {
 	return tools
 }
 
-// Truncate clips the result to at most MaxResultBytes, on a UTF-8 character boundary, and indicates that
-// it did so.
-func Truncate(result string) string {
-	if len(result) <= MaxResultBytes {
+// Truncate clips the result to at most limit bytes (MaxResultBytes if limit is 0), on a UTF-8 character
+// boundary, and indicates that it did so.
+func Truncate(result string, limit int) string {
+	if limit <= 0 {
+		limit = MaxResultBytes
+	}
+	if len(result) <= limit {
 		return result
 	}
-	cut := MaxResultBytes
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(result[cut]) {
 		cut--
 	}

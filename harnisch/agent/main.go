@@ -46,6 +46,11 @@ Use the provided tools to inspect files before answering questions about them.
 Do not guess at file contents. If a tool returns an error, read the error and
 adjust rather than repeating the same call.
 
+Your context window is limited, so spend it carefully. Find code with grep and
+read just the lines you need with read_file's offset and limit, rather than
+whole files. An edit's result shows the changed lines, so don't re-read a file
+to check an edit.
+
 Answer concisely.`
 
 // handleTermination makes SIGTERM and SIGHUP end the program. begin marks the program as quitting and
@@ -166,6 +171,8 @@ func run() error {
 		}
 		cancel()
 	}
+	// Size tool results to the context window, so one result can't crowd out the conversation.
+	root.SetResultLimit(tool.ResultLimit(llm.Capabilities().MaxInputTokens))
 
 	recorder := &sessionRecorder{store: st, root: root.Dir()}
 	var resumed []chat.Message
@@ -238,10 +245,11 @@ func run() error {
 
 	engine := permissions.NewEngine(root, prompter)
 	a := &agent.Agent{
-		Provider:    llm,
-		Tools:       registry,
-		Permissions: engine,
-		System:      defaultSystemPrompt,
+		Provider:       llm,
+		Tools:          registry,
+		Permissions:    engine,
+		System:         defaultSystemPrompt,
+		MaxResultBytes: root.ResultLimit(),
 	}
 	if st != nil {
 		a.Recorder = recorder

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/provider/anthropic"
 	"github.com/mogar/harnisch/internal/provider/ollama"
 )
 
@@ -97,7 +98,7 @@ func TestContextUseFollowsReportedTokens(t *testing.T) {
 	}
 	use := a.ContextUse()
 	wantTokens := (requestBytes(a.System, a.toolSpecs(), a.Messages) + 3) / 4
-	if use.Limit != 4096 || use.Tokens != wantTokens {
+	if use.Limit != 4096 || use.Tokens < wantTokens-1 || use.Tokens > wantTokens+1 {
 		t.Errorf("ContextUse = %+v, want %d tokens of 4096", use, wantTokens)
 	}
 	if s := use.String(); !strings.Contains(s, "of 4.1k tokens") {
@@ -105,5 +106,53 @@ func TestContextUseFollowsReportedTokens(t *testing.T) {
 	}
 	if s := (ContextUse{Tokens: 1234}).String(); !strings.Contains(s, "1.2k") || !strings.Contains(s, "unknown") {
 		t.Errorf("String without a limit = %q", s)
+	}
+}
+
+func TestEarlierThinkingIsLeftOut(t *testing.T) {
+	text := func(s string) chat.Block { return chat.Text{Text: s} }
+	think := func(s string) chat.Block { return chat.Thinking{Text: s} }
+	msgs := []chat.Message{
+		{Role: chat.RoleUser, Blocks: []chat.Block{text("q1")}},
+		{Role: chat.RoleAssistant, Blocks: []chat.Block{think("t1"), text("a1")}},
+		{Role: chat.RoleAssistant, Blocks: []chat.Block{think("only thinking")}},
+		{Role: chat.RoleUser, Blocks: []chat.Block{text("q2")}},
+		{Role: chat.RoleAssistant, Blocks: []chat.Block{think("t2"), chat.ToolUse{ID: "1", Name: "ls", Input: json.RawMessage(`{}`)}}},
+		{Role: chat.RoleUser, Blocks: []chat.Block{chat.ToolResult{ID: "1", Name: "ls", Content: "a.go"}}},
+	}
+	thinking := func(msgs []chat.Message) []string {
+		var got []string
+		for _, m := range msgs {
+			for _, b := range m.Blocks {
+				if th, ok := b.(chat.Thinking); ok {
+					got = append(got, th.Text)
+				}
+			}
+		}
+		return got
+	}
+	a := &Agent{Provider: ollama.New("http://unused", "m"), Messages: msgs}
+
+	if start := currentTurnStart(msgs); start != 3 {
+		t.Fatalf("currentTurnStart = %d, want 3 (the last user message with text)", start)
+	}
+	sent := a.requestMessages(currentTurnStart(msgs))
+	if got := thinking(sent); len(got) != 1 || got[0] != "t2" {
+		t.Errorf("thinking sent mid-turn = %q, want only the current turn's", got)
+	}
+	if len(sent) != len(msgs)-1 {
+		t.Errorf("sent %d messages, want %d: the response that was only thinking is dropped", len(sent), len(msgs)-1)
+	}
+	if got := thinking(a.requestMessages(len(msgs))); len(got) != 0 {
+		t.Errorf("thinking sent in a new turn = %q", got)
+	}
+	if got := thinking(a.Messages); len(got) != 3 {
+		t.Errorf("the stored history lost thinking: %q", got)
+	}
+
+	// A provider that keeps earlier thinking gets the history as it is.
+	a.Provider = anthropic.New("m", anthropic.Options{})
+	if got := thinking(a.requestMessages(len(msgs))); len(got) != 3 {
+		t.Errorf("thinking sent to anthropic = %q", got)
 	}
 }

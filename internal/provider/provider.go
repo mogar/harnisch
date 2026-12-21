@@ -20,6 +20,10 @@ type Capabilities struct {
 	// MaxInputTokens is the most tokens a request (system prompt, tools and messages) may hold, with
 	// room left for the response; 0 if unknown.
 	MaxInputTokens int
+	// CurrentThinkingOnly means the model uses thinking only from the current turn (the responses since
+	// the user's last message), so earlier thinking is left out of requests to save room. Leave it unset
+	// for a provider whose prompt cache holds earlier thinking, where removing it would cost a cache miss.
+	CurrentThinkingOnly bool
 }
 
 // Tool definition as presented to the model.

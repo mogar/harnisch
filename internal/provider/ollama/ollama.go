@@ -58,6 +58,9 @@ func (c *Client) Capabilities() provider.Capabilities {
 		EditFormat:        "whole_file", // small models can struggle with exact-match replacement
 		Images:            false,
 		MaxInputTokens:    c.maxInput(),
+		// Earlier thinking is sent back to the server, and whether the model's chat template uses it
+		// varies; dropping it saves room either way.
+		CurrentThinkingOnly: true,
 	}
 }
 
