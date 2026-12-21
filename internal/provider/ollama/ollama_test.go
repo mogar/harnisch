@@ -77,30 +77,33 @@ func TestLengthDoneReasonIsMaxTokens(t *testing.T) {
 	}
 }
 
-func TestNumCtxIsSentAndNearlyFullWindowWarns(t *testing.T) {
+func TestOptionsAndInputBudget(t *testing.T) {
 	var req wireRequest
-	srv := serve(t, line(map[string]any{"message": map[string]any{"content": "ok"}, "done": true, "done_reason": "stop",
-		"prompt_eval_count": 7900, "eval_count": 100}), &req)
+	srv := serve(t, line(map[string]any{"message": map[string]any{"content": "ok"}, "done": true}), &req)
 	c := New(srv.URL, "m")
-	c.NumCtx = 8192
-	evs := collect(t, c)
-	if got := req.Options["num_ctx"]; got != float64(8192) {
-		t.Errorf("num_ctx = %v", got)
+	c.NumCtx, c.NumPredict = 8192, 1024
+	collect(t, c)
+	if req.Options["num_ctx"] != float64(8192) || req.Options["num_predict"] != float64(1024) {
+		t.Errorf("options = %v", req.Options)
 	}
-	if w := find(evs, provider.EventWarning); w == nil || !strings.Contains(w.Text, "8192") {
-		t.Errorf("no warning for a full window: %+v", evs)
+	if got := c.Capabilities().MaxInputTokens; got != 8192-1024 {
+		t.Errorf("MaxInputTokens = %d, want the window less the response reserve", got)
 	}
 
-	// Plenty of room: no warning. No NumCtx: the option is left to the server.
-	srv = serve(t, line(map[string]any{"message": map[string]any{"content": "ok"}, "done": true,
-		"prompt_eval_count": 100, "eval_count": 10}), &req)
+	// Unset, the options are left to the server and the budget is unknown.
 	req = wireRequest{}
 	c = New(srv.URL, "m")
-	if evs := collect(t, c); find(evs, provider.EventWarning) != nil {
-		t.Error("unexpected warning")
-	}
+	collect(t, c)
 	if req.Options != nil {
-		t.Errorf("options sent without NumCtx: %v", req.Options)
+		t.Errorf("options sent without NumCtx or NumPredict: %v", req.Options)
+	}
+	for _, tc := range []struct{ ctx, predict, want int }{
+		{0, 0, 0}, {0, 512, 0}, {4096, 0, 4096}, {4096, 4096, 0},
+	} {
+		c.NumCtx, c.NumPredict = tc.ctx, tc.predict
+		if got := c.Capabilities().MaxInputTokens; got != tc.want {
+			t.Errorf("NumCtx %d NumPredict %d: MaxInputTokens = %d, want %d", tc.ctx, tc.predict, got, tc.want)
+		}
 	}
 }
 

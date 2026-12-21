@@ -21,9 +21,12 @@ type Client struct {
 	// NumCtx is the context window to request, in tokens; 0 leaves it to the server. Ollama's default is
 	// small, and when a prompt doesn't fit it silently drops the oldest messages.
 	NumCtx int
-	HTTP   *http.Client
-	name   string
-	model  string
+	// NumPredict caps the tokens in a response (thinking included); 0 leaves it to the server, which
+	// doesn't cap it. The cap is reserved out of NumCtx, so a prompt that fits leaves room to answer.
+	NumPredict int
+	HTTP       *http.Client
+	name       string
+	model      string
 }
 
 func New(host, model string) *Client {
@@ -54,7 +57,16 @@ func (c *Client) Capabilities() provider.Capabilities {
 		PromptCaching:     false,
 		EditFormat:        "whole_file", // small models can struggle with exact-match replacement
 		Images:            false,
+		MaxInputTokens:    c.maxInput(),
 	}
+}
+
+// maxInput is the prompt budget: the window less the room reserved for the response.
+func (c *Client) maxInput() int {
+	if c.NumCtx <= 0 || c.NumPredict >= c.NumCtx {
+		return 0
+	}
+	return c.NumCtx - max(c.NumPredict, 0)
 }
 
 // wire types
@@ -191,8 +203,14 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 		Tools:    toolDefs(req.Tools),
 		Stream:   true,
 	}
-	if c.NumCtx > 0 {
-		wreq.Options = map[string]any{"num_ctx": c.NumCtx}
+	if c.NumCtx > 0 || c.NumPredict > 0 {
+		wreq.Options = map[string]any{}
+		if c.NumCtx > 0 {
+			wreq.Options["num_ctx"] = c.NumCtx
+		}
+		if c.NumPredict > 0 {
+			wreq.Options["num_predict"] = c.NumPredict
+		}
 	}
 	body, err := json.Marshal(wreq)
 	if err != nil {
@@ -294,11 +312,6 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 			}
 
 			if chunk.Done {
-				if w := c.contextWarning(chunk); w != "" {
-					if !send(ctx, events, provider.Event{Kind: provider.EventWarning, Text: w}) {
-						return
-					}
-				}
 				finish(&provider.Usage{
 					InputTokens:  chunk.PromptEvalCount,
 					OutputTokens: chunk.EvalCount,
@@ -309,18 +322,6 @@ func (c *Client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	}()
 
 	return events, nil
-}
-
-// contextWarning says when a response used nearly all of the context window. Ollama doesn't report
-// truncating a prompt, so this is a heuristic: when the window is full, older messages were probably
-// dropped. Prompt tokens reused from the server's cache may not be counted, so it can miss.
-func (c *Client) contextWarning(chunk wireChunk) string {
-	used := chunk.PromptEvalCount + chunk.EvalCount
-	if c.NumCtx <= 0 || used*10 < c.NumCtx*9 {
-		return ""
-	}
-	return fmt.Sprintf("this response used %d of the model's %d-token context window; Ollama silently drops the "+
-		"oldest messages once it is full (raise -num-ctx if memory allows, or start a new session)", used, c.NumCtx)
 }
 
 func send(ctx context.Context, ch chan<- provider.Event, ev provider.Event) bool {

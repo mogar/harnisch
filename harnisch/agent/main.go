@@ -92,6 +92,7 @@ func run() error {
 		providerName = flag.String("provider", "ollama", "model provider: ollama or anthropic")
 		host         = flag.String("host", "http://localhost:11434", "Ollama server URL")
 		numCtx       = flag.Int("num-ctx", 32768, "ollama: context window in tokens (lower it if the model doesn't fit in memory; 0 uses the server default, which is small)")
+		numPredict   = flag.Int("num-predict", 8192, "ollama: most tokens in one response, thinking included; reserved out of -num-ctx (0 for no limit)")
 		model        = flag.String("model", "", "model name (default qwen3.8:27b for ollama, "+anthropic.DefaultModel+" for anthropic)")
 		effort       = flag.String("effort", "high", "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
 		noFallbacks  = flag.Bool("no-fallbacks", false, "anthropic: disable server-side refusal fallbacks")
@@ -113,8 +114,12 @@ func run() error {
 		if m == "" {
 			m = "qwen3.8:27b"
 		}
+		if *numCtx > 0 && *numPredict >= *numCtx {
+			return fmt.Errorf("-num-predict (%d) must be smaller than -num-ctx (%d), to leave room for the conversation", *numPredict, *numCtx)
+		}
 		c := ollama.New(*host, m)
 		c.NumCtx = *numCtx
+		c.NumPredict = *numPredict
 		llm = c
 	case "anthropic":
 		// Credentials come from the SDK's standard resolution: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
@@ -152,6 +157,14 @@ func run() error {
 	}
 	if *showAudit > 0 {
 		return printAudit(ctx, st, root.Dir(), *showAudit)
+	}
+
+	if c, ok := llm.(*anthropic.Client); ok {
+		lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := c.LoadLimits(lookupCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "the model's context window is unknown, so requests aren't checked against it: %v\n", termsafe.Text(err.Error()))
+		}
+		cancel()
 	}
 
 	recorder := &sessionRecorder{store: st, root: root.Dir()}
@@ -251,6 +264,7 @@ func run() error {
 		fmt.Println("session saving is off.")
 	case resumed != nil:
 		fmt.Printf("resumed session %s (%d messages). Files must be re-read before they can be edited.\n", recorder.id, len(resumed))
+		fmt.Printf("context: %s\n", a.ContextUse())
 	}
 	if bashNote != "" {
 		fmt.Println(bashNote)
@@ -328,6 +342,7 @@ func run() error {
 			fmt.Printf("in=%d out=%d cache_read=%d cache_write=%d\n",
 				a.Usage.InputTokens, a.Usage.OutputTokens,
 				a.Usage.CacheReadTokens, a.Usage.CacheWriteTokens)
+			fmt.Printf("context: %s\n", a.ContextUse())
 			continue
 		}
 
@@ -371,11 +386,12 @@ func run() error {
 		}
 		fmt.Println()
 		if err != nil && !errors.Is(err, context.Canceled) {
-			fmt.Fprintln(os.Stderr, "turn failed: ", termsafe.Text(err.Error()))
+			fmt.Fprintln(os.Stderr, "turn failed:", termsafe.Text(err.Error()))
 			if errors.Is(err, provider.ErrContextWindow) {
-				fmt.Fprintln(os.Stderr, "This session can't continue; /new starts a fresh one.")
+				fmt.Fprintln(os.Stderr, "/new starts a fresh session.")
 			}
 		}
+		fmt.Printf("[context: %s]\n", a.ContextUse())
 	}
 	return nil
 }

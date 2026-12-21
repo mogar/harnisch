@@ -17,6 +17,9 @@ type Capabilities struct {
 	PromptCaching     bool   // Whether the provider can cache prompts and results for repeated calls.
 	EditFormat        string // The format the provider expects for edits. Empty if edits are not supported.
 	Images            bool   // Whether the provider can generate images.
+	// MaxInputTokens is the most tokens a request (system prompt, tools and messages) may hold, with
+	// room left for the response; 0 if unknown.
+	MaxInputTokens int
 }
 
 // Tool definition as presented to the model.

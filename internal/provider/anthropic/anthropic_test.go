@@ -411,3 +411,46 @@ func TestStreamErrorIsReported(t *testing.T) {
 		t.Errorf("err = %v, want a 429", r.err)
 	}
 }
+
+func TestLoadLimits(t *testing.T) {
+	var streamBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models/claude-test":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"type":"model","id":"claude-test","display_name":"Test","created_at":"2026-01-01T00:00:00Z",`+
+				`"max_input_tokens":200000,"max_tokens":32000}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
+			streamBody, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, sse(messageStart("claude-test"), textBlock(0, "ok"), messageDelta("end_turn", nil), messageStop()))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := New("claude-test", Options{ClientOptions: []option.RequestOption{
+		option.WithBaseURL(srv.URL), option.WithAPIKey("test-key"), option.WithMaxRetries(0),
+	}})
+
+	if got := c.Capabilities().MaxInputTokens; got != 0 {
+		t.Errorf("MaxInputTokens before lookup = %d, want 0 (unknown)", got)
+	}
+	if err := c.LoadLimits(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Capabilities().MaxInputTokens; got != 200000 {
+		t.Errorf("MaxInputTokens = %d", got)
+	}
+
+	// The default response limit is lowered to the model's maximum.
+	collect(t, c, provider.Request{Messages: []chat.Message{userMsg("hi")}})
+	var b map[string]any
+	if err := json.Unmarshal(streamBody, &b); err != nil {
+		t.Fatal(err)
+	}
+	if b["max_tokens"] != float64(32000) {
+		t.Errorf("max_tokens = %v, want the model's 32000", b["max_tokens"])
+	}
+}

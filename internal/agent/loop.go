@@ -65,6 +65,7 @@ type Agent struct {
 
 	saved        int           // Messages[:saved] have been recorded
 	pendingUsage []UsageRecord // usage not yet recorded
+	meter        contextMeter  // estimates the size of requests
 }
 
 // Resume continues a stored session. Its messages are already recorded.
@@ -120,6 +121,12 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 		assistant, stop, err := a.stream(ctx, out)
 		if len(assistant.Blocks) > 0 {
 			a.Messages = append(a.Messages, assistant)
+		}
+		if err != nil && turn == 0 && errors.Is(err, provider.ErrContextWindow) {
+			// The check before sending failed, so the model never saw this message. Drop it, so the user
+			// can send something shorter, or start over, without it taking up room.
+			a.Messages = a.Messages[:len(a.Messages)-1]
+			return fmt.Errorf("%w; your message was not sent", err)
 		}
 		if err != nil {
 			reason := "the response failed before this tool call could run"
@@ -198,13 +205,11 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 	}
 	var stop streamStop
 
-	var specs []provider.ToolSpec
-	for _, t := range a.Tools.All() {
-		specs = append(specs, provider.ToolSpec{
-			Name:        t.Name(),
-			Description: t.Description(),
-			Schema:      t.Schema(),
-		})
+	specs := a.toolSpecs()
+	// A request that doesn't fit would fail, or worse, be silently cut short by the provider.
+	reqBytes := requestBytes(a.System, specs, a.Messages)
+	if err := a.checkFits(reqBytes); err != nil {
+		return msg, stop, err
 	}
 
 	events, err := a.Provider.Stream(ctx, provider.Request{
@@ -253,6 +258,7 @@ func (a *Agent) stream(ctx context.Context, out io.Writer) (chat.Message, stream
 
 	if usage != nil {
 		a.pendingUsage = append(a.pendingUsage, UsageRecord{Provider: msg.Provider, Model: msg.Model, Usage: *usage})
+		a.meter.observe(reqBytes, *usage)
 	}
 
 	if err == nil {
@@ -336,6 +342,18 @@ func errorResult(call chat.ToolUse, msg string) chat.ToolResult {
 		Content: "Error: " + msg,
 		IsError: true,
 	}
+}
+
+func (a *Agent) toolSpecs() []provider.ToolSpec {
+	var specs []provider.ToolSpec
+	for _, t := range a.Tools.All() {
+		specs = append(specs, provider.ToolSpec{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Schema:      t.Schema(),
+		})
+	}
+	return specs
 }
 
 func (a *Agent) toolNames() string {

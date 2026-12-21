@@ -45,6 +45,9 @@ type Client struct {
 	client sdk.Client
 	model  string
 	opts   Options
+	// The model's limits, from LoadLimits; 0 if not looked up.
+	maxInput  int
+	maxOutput int
 }
 
 func New(model string, opts Options) *Client {
@@ -59,6 +62,18 @@ func New(model string, opts Options) *Client {
 	}
 }
 
+// LoadLimits looks up the model's context window and output limit with the Models API. Call it before
+// the first request; until then the window is unknown and responses may use defaultMaxTokens.
+func (c *Client) LoadLimits(ctx context.Context) error {
+	info, err := c.client.Models.Get(ctx, c.model, sdk.ModelGetParams{})
+	if err != nil {
+		return fmt.Errorf("looking up model %s: %w", c.model, err)
+	}
+	c.maxInput = int(info.MaxInputTokens)
+	c.maxOutput = int(info.MaxTokens)
+	return nil
+}
+
 func (c *Client) Name() string  { return Name }
 func (c *Client) Model() string { return c.model }
 
@@ -70,6 +85,7 @@ func (c *Client) Capabilities() provider.Capabilities {
 		PromptCaching:     true,
 		EditFormat:        "find_replace",
 		Images:            true,
+		MaxInputTokens:    c.maxInput,
 	}
 }
 
@@ -79,6 +95,9 @@ func (c *Client) params(req provider.Request) (sdk.BetaMessageNewParams, error) 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = defaultMaxTokens
+	}
+	if c.maxOutput > 0 {
+		maxTokens = min(maxTokens, c.maxOutput)
 	}
 
 	tools, err := toolParams(req.Tools)

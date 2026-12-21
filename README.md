@@ -128,8 +128,12 @@ curl http://localhost:11434/api/chat -d '{
 The harness asks for a 32k-token context window (`-num-ctx 32768`). Ollama's own default is much
 smaller, and when a conversation doesn't fit it silently drops the oldest messages. A larger window
 needs more memory; if the model no longer fits on your GPU, lower `-num-ctx`. `-num-ctx 0` leaves it
-to the server. When a response uses 90% or more of the window, the harness prints a warning. This is a
-heuristic, because Ollama doesn't report truncation.
+to the server.
+
+`-num-predict` (default 8192) caps each response, thinking included, and is reserved out of the
+window: with the defaults a request may hold about 24.6k tokens. A response that hits the cap stops
+the turn ("hit the output token limit"); if that happens often with a thinking model, raise it, at
+the cost of room for the conversation.
 
 ### anthropic
 
@@ -147,6 +151,20 @@ Credentials are resolved by the SDK: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_T
 - Prompt caching: an explicit breakpoint after tools + system, plus automatic caching on the history.
   Check `/usage` for `cache_read` > 0 after the second turn.
 - Server-side refusal fallbacks are on by default (`-no-fallbacks` to disable).
+- At startup the model's context window and output limit are looked up with the Models API. If the
+  lookup fails, requests aren't checked against the window.
+
+## Context window
+
+After each turn the harness prints how full the context window is, e.g.
+`[context: 18.2k of 24.6k tokens (74%)]`; `/usage` shows it too. Before each request it estimates the
+request's size and refuses to send one that won't fit, since Ollama would silently drop the oldest
+messages. If your message is what tipped it over, it isn't sent or kept; otherwise `/new` starts a
+fresh session.
+
+The estimate converts the request's bytes to tokens at the rate the provider's last report showed. The
+first request of a run uses a cautious guess of 3 bytes per token, so a resumed long session may be
+refused when it would just fit; reports that look like they left out cached tokens are ignored.
 
 ## Contributing
 
