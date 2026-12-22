@@ -2,19 +2,15 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/provider"
-	"github.com/mogar/harnisch/internal/termsafe"
 	"github.com/mogar/harnisch/internal/tool"
 )
 
@@ -64,6 +60,9 @@ type Agent struct {
 	ForgetOutputs func(ids []string)
 	Recorder      Recorder // nil keeps the session in memory only
 	Auditor       Auditor  // nil keeps no audit log
+	// Events, if set, is told what happens during a turn or a compaction, as it happens, so a frontend
+	// can show it. It is called on the goroutine running the turn; the turn waits while it runs.
+	Events func(Event)
 
 	Messages []chat.Message
 	Usage    provider.Usage // accumulated across the session
@@ -111,7 +110,7 @@ func (a *Agent) flush(ctx context.Context) error {
 // Turn sends one user message and runs the loop to completion. Each loop step (the model's response
 // plus its tool results) is recorded as one unit, so a crash never stores a tool call without its
 // result.
-func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err error) {
+func (a *Agent) Turn(ctx context.Context, userText string) (err error) {
 	defer func() {
 		if ferr := a.flush(ctx); ferr != nil {
 			err = errors.Join(err, fmt.Errorf("saving session: %w", ferr))
@@ -132,10 +131,10 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 	specs := a.toolSpecs()
 	retried := false // whether this step has been retried after compacting
 	for turn := 0; turn < maxTurns; turn++ {
-		if err := a.makeRoom(ctx, out, specs); err != nil {
+		if err := a.makeRoom(ctx, specs); err != nil {
 			return err
 		}
-		assistant, stop, err := a.stream(ctx, out, specs)
+		assistant, stop, err := a.stream(ctx, specs)
 
 		var notSent *notSentError
 		unsent := errors.As(err, &notSent)
@@ -143,8 +142,8 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 			(err != nil && errors.Is(err, provider.ErrContextWindow))
 		if overflow && !retried && ctx.Err() == nil {
 			retried = true
-			fmt.Fprint(out, "\n[context: the conversation doesn't fit in the context window]\n")
-			if a.compactToRetry(ctx, out) {
+			a.emitText(EventContext, "the conversation doesn't fit in the context window")
+			if a.compactToRetry(ctx) {
 				// Send the step again. A response cut off by the full window is dropped: it was shown,
 				// but it may be incomplete, and keeping it would leave less room for the retry.
 				turn--
@@ -198,7 +197,7 @@ func (a *Agent) Turn(ctx context.Context, userText string, out io.Writer) (err e
 				continue
 			}
 			var result chat.Block
-			result, stopErr = a.execute(ctx, call, out)
+			result, stopErr = a.execute(ctx, call)
 			results = append(results, result)
 		}
 
@@ -248,9 +247,9 @@ type streamStop struct {
 	detail string
 }
 
-// stream runs one inference call. Deltas are printed as they arrive; the returned message holds the
+// stream runs one inference call. Deltas are reported as they arrive; the returned message holds the
 // blocks the provider emitted for the finished response.
-func (a *Agent) stream(ctx context.Context, out io.Writer, specs []provider.ToolSpec) (chat.Message, streamStop, error) {
+func (a *Agent) stream(ctx context.Context, specs []provider.ToolSpec) (chat.Message, streamStop, error) {
 	msg := chat.Message{
 		Role:     chat.RoleAssistant,
 		Provider: a.Provider.Name(),
@@ -284,11 +283,9 @@ func (a *Agent) stream(ctx context.Context, out io.Writer, specs []provider.Tool
 		switch ev.Kind {
 		case provider.EventTextDelta:
 			shown.WriteString(ev.Text)
-			// Stream to the user on arrival. The model's text can echo anything it read, including
-			// terminal escape sequences, so it is escaped for display (the history keeps it as sent).
-			fmt.Fprint(out, termsafe.Text(ev.Text))
+			a.emitText(EventText, ev.Text)
 		case provider.EventThinkingDelta:
-			// not displayed yet
+			a.emitText(EventThinking, ev.Text)
 		case provider.EventBlock:
 			msg.Blocks = append(msg.Blocks, ev.Block)
 		case provider.EventUsage:
@@ -305,7 +302,7 @@ func (a *Agent) stream(ctx context.Context, out io.Writer, specs []provider.Tool
 		case provider.EventError:
 			err = ev.Err
 		case provider.EventWarning:
-			fmt.Fprintf(out, "\n[warning: %s]\n", termsafe.Text(ev.Text))
+			a.emitText(EventWarning, ev.Text)
 		}
 	}
 
@@ -323,24 +320,30 @@ func (a *Agent) stream(ctx context.Context, out io.Writer, specs []provider.Tool
 	return msg, stop, err
 }
 
-// execute prepares, authorizes, and runs one tool call. Failures are reported to the model in the
-// returned block; a non-nil error means the turn should stop (the permission prompt was interrupted,
-// or the decision couldn't be written to the audit log).
-func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (chat.Block, error) {
-	fmt.Fprintf(out, "\n[tool call: %s %s]\n", termsafe.Strict(call.Name), termsafe.Strict(compact(call.Input)))
+// execute prepares, authorizes, and runs one tool call, reporting it and its outcome as events.
+// Failures are reported to the model in the returned block; a non-nil error means the turn should stop
+// (the permission prompt was interrupted, or the decision couldn't be written to the audit log).
+func (a *Agent) execute(ctx context.Context, call chat.ToolUse) (chat.Block, error) {
+	a.emit(Event{Kind: EventToolCall, Call: call})
+	result, denied, err := a.runCall(ctx, call)
+	a.emit(Event{Kind: EventToolResult, Call: call, Result: result, Denied: denied})
+	return result, err
+}
 
+// runCall does the work of execute. denied reports that the user or the policy refused the call.
+func (a *Agent) runCall(ctx context.Context, call chat.ToolUse) (result chat.ToolResult, denied bool, err error) {
 	t, ok := a.Tools.Get(call.Name)
 	if !ok {
-		return errorResult(call, fmt.Sprintf("tool %s not found in %s", call.Name, a.toolNames())), nil
+		return errorResult(call, fmt.Sprintf("tool %s not found in %s", call.Name, a.toolNames())), false, nil
 	}
 
 	prepared, err := t.Prepare(call.Input)
 	if err != nil {
-		return errorResult(call, fmt.Sprintf("tool %s rejected input: %v", call.Name, err)), nil
+		return errorResult(call, fmt.Sprintf("tool %s rejected input: %v", call.Name, err)), false, nil
 	}
 
 	if a.Permissions == nil {
-		return errorResult(call, "no permissions engine configured; tool calls are disabled"), nil
+		return errorResult(call, "no permissions engine configured; tool calls are disabled"), true, nil
 	}
 	accesses := prepared.Accesses()
 	verdict, authErr := a.Permissions.Authorize(ctx, call.Name, accesses)
@@ -349,30 +352,29 @@ func (a *Agent) execute(ctx context.Context, call chat.ToolUse, out io.Writer) (
 		rec := AuditRecord{ToolUseID: call.ID, Tool: call.Name, Input: call.Input, Accesses: accesses, Verdict: verdict}
 		if err := a.Auditor.Audit(context.WithoutCancel(ctx), rec); err != nil {
 			return errorResult(call, "the permission decision could not be written to the audit log, so the call was not run"),
-				errors.Join(authErr, fmt.Errorf("writing audit log: %w", err))
+				false, errors.Join(authErr, fmt.Errorf("writing audit log: %w", err))
 		}
 	}
 	if verdict.Warning != "" {
-		fmt.Fprintf(out, "[warning: %s]\n", termsafe.Text(verdict.Warning))
+		a.emitText(EventWarning, verdict.Warning)
 	}
 	if authErr != nil {
-		return errorResult(call, "cancelled while awaiting permission"), authErr
+		return errorResult(call, "cancelled while awaiting permission"), false, authErr
 	}
 	if !verdict.Allowed {
-		fmt.Fprintln(out, "[denied]")
-		return errorResult(call, verdict.Message), nil
+		return errorResult(call, verdict.Message), true, nil
 	}
 
-	result, err := prepared.Run(tool.WithCallID(ctx, call.ID))
+	out, err := prepared.Run(tool.WithCallID(ctx, call.ID))
 	if err != nil {
-		return errorResult(call, fmt.Sprintf("tool %s execution failed: %v", call.Name, err)), nil
+		return errorResult(call, fmt.Sprintf("tool %s execution failed: %v", call.Name, err)), false, nil
 	}
 
 	return chat.ToolResult{
 		ID:      call.ID,
 		Name:    call.Name,
-		Content: tool.Truncate(result, a.MaxResultBytes),
-	}, nil
+		Content: tool.Truncate(out, a.MaxResultBytes),
+	}, false, nil
 }
 
 // settleOrphans guarantees every tool call has a tool result. This is necessary for some models.
@@ -415,24 +417,4 @@ func (a *Agent) toolNames() string {
 		names = append(names, t.Name())
 	}
 	return strings.Join(names, ", ")
-}
-
-func compact(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return "{}"
-	}
-
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, raw); err != nil {
-		return string(raw)
-	}
-	s := buf.String()
-	if len(s) > 120 {
-		cut := 120
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		return s[:cut] + "..."
-	}
-	return s
 }

@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 	"testing"
 
@@ -62,7 +61,7 @@ func TestOversizedRequestIsNotSent(t *testing.T) {
 	c := a.Provider.(*ollama.Client)
 	c.NumCtx, c.NumPredict = 2000, 1000 // room for about 3000 bytes before calibration
 
-	err := a.Turn(t.Context(), strings.Repeat("x", 4000), io.Discard)
+	err := a.Turn(t.Context(), strings.Repeat("x", 4000))
 	if !errors.Is(err, provider.ErrContextWindow) || !strings.Contains(err.Error(), "not sent") {
 		t.Fatalf("err = %v", err)
 	}
@@ -90,7 +89,7 @@ func TestContextUseFollowsReportedTokens(t *testing.T) {
 	a := newTestAgent(t, srv, t.TempDir())
 	a.Provider.(*ollama.Client).NumCtx = 4096
 
-	if err := a.Turn(t.Context(), "hi", io.Discard); err != nil {
+	if err := a.Turn(t.Context(), "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if r := a.meter.bytesPerToken; r < 3.99 || r > 4.01 {

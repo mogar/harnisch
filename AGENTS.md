@@ -21,7 +21,9 @@ go build -o bin/agent ./harnisch/agent
 
 - `harnisch/agent/`: the CLI. Flags and wiring are in `main.go`. Slash commands are entries in the
   table in `commands.go`; add a command there and nowhere else.
-- `internal/agent/`: the loop, context accounting, trimming and compaction.
+- `internal/agent/`: the loop, context accounting, trimming and compaction. It never writes to the
+  terminal: it reports what happens as `Event`s (`events.go`), with text as produced, and each frontend
+  renders them. The terminal's renderer is `harnisch/agent/render.go`.
 - `internal/tool/`: tools. `fs.go` holds the file tools and `Root`, which tracks what the model has read.
 - `internal/permissions/`: the policy engine, plus protected and secret paths (`sensitive.go`).
 - `internal/sandbox/`: the bubblewrap command line.

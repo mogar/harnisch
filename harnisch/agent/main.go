@@ -229,6 +229,9 @@ func run() error {
 		recorder.id = id
 	}
 
+	// Everything the agent reports is shown through the renderer, which escapes it for the terminal.
+	render := newRenderer(os.Stdout)
+
 	tools := []tool.Tool{
 		tool.ReadFile{Root: root},
 		tool.ListDir{Root: root},
@@ -247,9 +250,7 @@ func run() error {
 		if err := sbx.Check(ctx); err != nil {
 			bashNote = fmt.Sprintf("bash tool disabled: %v", err)
 		} else {
-			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: func(msg string) {
-				fmt.Printf("[warning: %s]\n", termsafe.Text(msg))
-			}})
+			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: render.warning})
 			bashNote = "bash commands run sandboxed, without network access."
 			if cfg.Bash.Network {
 				bashNote = "bash commands run sandboxed, WITH network access."
@@ -287,6 +288,7 @@ func run() error {
 		Permissions:    engine,
 		MaxResultBytes: root.ResultLimit(),
 		ForgetOutputs:  root.ForgetCalls,
+		Events:         render.event,
 	}
 	if st != nil {
 		a.Recorder = recorder
@@ -388,7 +390,7 @@ func run() error {
 			}
 		}()
 
-		err = a.Turn(turnCtx, line, os.Stdout)
+		err = a.Turn(turnCtx, line)
 		close(done)
 		turnMu.Lock()
 		cancelTurn = nil

@@ -164,12 +164,12 @@ func TestTurnTrimsBeforeSending(t *testing.T) {
 	size := requestBytes(a.System, a.toolSpecs(), a.Messages)
 	a.Provider.(*ollama.Client).NumCtx = int(float64(size)/tuning.DefaultBytesPerToken) * 100 / 80
 
-	var out bytes.Buffer
-	if err := a.Turn(t.Context(), "next", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(t.Context(), "next"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "removed the output of") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(events.joined(EventContext), "removed the output of") {
+		t.Errorf("output = %q", events.joined(EventContext))
 	}
 	if len(forgotten) == 0 || forgotten[0] != "c1" || !slices.Equal(forgotten, keys(a.trimmed)) {
 		t.Errorf("forgotten = %v, trimmed = %v", forgotten, a.trimmed)
@@ -242,15 +242,15 @@ func rereadAgent(repeats int) (*Agent, *scriptedProvider) {
 
 func TestReRunningTrimmedCallsCompacts(t *testing.T) {
 	a, p := rereadAgent(2)
-	var out bytes.Buffer
-	if err := a.makeRoom(t.Context(), &out, nil); err != nil {
+	events := record(a)
+	if err := a.makeRoom(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.reqs) != 1 || p.reqs[0].System != summarySystem {
 		t.Fatalf("requests = %d, want the summary request", len(p.reqs))
 	}
-	if !strings.Contains(out.String(), "2 tool call(s) were run again") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(events.joined(EventContext), "2 tool call(s) were run again") {
+		t.Errorf("output = %q", events.joined(EventContext))
 	}
 	if _, ok := a.lastCompaction(); !ok || a.trimmedAt != nil {
 		t.Errorf("no compaction, or repeats still counted (%v)", a.trimmedAt)
@@ -258,11 +258,11 @@ func TestReRunningTrimmedCallsCompacts(t *testing.T) {
 
 	// One repeat isn't a loop yet: trimming goes on as usual.
 	a, p = rereadAgent(1)
-	out.Reset()
-	if err := a.makeRoom(t.Context(), &out, nil); err != nil {
+	events = record(a)
+	if err := a.makeRoom(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.reqs) != 0 || !strings.Contains(out.String(), "removed the output of") {
-		t.Errorf("requests = %d, output = %q", len(p.reqs), out.String())
+	if len(p.reqs) != 0 || !strings.Contains(events.joined(EventContext), "removed the output of") {
+		t.Errorf("requests = %d, output = %q", len(p.reqs), events.joined(EventContext))
 	}
 }

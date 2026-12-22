@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
-	"github.com/mogar/harnisch/internal/termsafe"
 	"github.com/mogar/harnisch/internal/tuning"
 )
 
@@ -167,12 +165,12 @@ func hasText(m chat.Message) bool {
 
 // Compact replaces the conversation so far with a summary, keeping the latest messages, and records the
 // compaction. focus, if not empty, tells the model what the summary should pay most attention to.
-func (a *Agent) Compact(ctx context.Context, focus string, out io.Writer) error {
+func (a *Agent) Compact(ctx context.Context, focus string) error {
 	keepFrom, _, err := a.planCompaction()
 	if err != nil {
 		return err
 	}
-	if err := a.summarize(ctx, out, keepFrom, focus); err != nil {
+	if err := a.summarize(ctx, keepFrom, focus); err != nil {
 		return err
 	}
 	if err := a.flush(ctx); err != nil {
@@ -185,17 +183,17 @@ func (a *Agent) Compact(ctx context.Context, focus string, out io.Writer) error 
 // isn't enough, summarizes the earlier conversation. If the model has been re-running calls whose output
 // was trimmed, it summarizes straight away, since trimming more would only be undone again. A request
 // that still doesn't fit is caught by the check before sending. The only error is ctx's.
-func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.ToolSpec) error {
+func (a *Agent) makeRoom(ctx context.Context, specs []provider.ToolSpec) error {
 	limit := a.Provider.Capabilities().MaxInputTokens
 	if limit > 0 && tuning.TrimmedRepeatsToCompact > 0 && a.wouldFill(specs, limit, tuning.TrimAt) {
 		if n := a.trimmedRepeats(); n >= tuning.TrimmedRepeatsToCompact {
 			if keepFrom, _, err := a.planCompaction(); err == nil {
-				fmt.Fprintf(out, "\n[context: %d tool call(s) were run again after their output was removed; summarizing instead of removing more]\n", n)
-				if err := a.summarize(ctx, out, keepFrom, ""); err != nil {
+				a.emitText(EventContext, fmt.Sprintf("%d tool call(s) were run again after their output was removed; summarizing instead of removing more", n))
+				if err := a.summarize(ctx, keepFrom, ""); err != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					fmt.Fprintf(out, "[context: could not summarize the conversation: %s]\n", termsafe.Text(err.Error()))
+					a.emitText(EventContext, "could not summarize the conversation: "+err.Error())
 				}
 			}
 		}
@@ -203,7 +201,7 @@ func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.To
 
 	start := currentTurnStart(a.window())
 	if ids := a.trim(start, specs); len(ids) > 0 {
-		fmt.Fprintf(out, "\n[context: removed the output of %d earlier tool call(s) to make room]\n", len(ids))
+		a.emitText(EventContext, fmt.Sprintf("removed the output of %d earlier tool call(s) to make room", len(ids)))
 		if a.ForgetOutputs != nil {
 			a.ForgetOutputs(ids)
 		}
@@ -215,11 +213,11 @@ func (a *Agent) makeRoom(ctx context.Context, out io.Writer, specs []provider.To
 	if err != nil || oldBytes*100 < a.tokenBytes(limit)*tuning.CompactWorthPct {
 		return nil // too little to summarize to be worth a call
 	}
-	if err := a.summarize(ctx, out, keepFrom, ""); err != nil {
+	if err := a.summarize(ctx, keepFrom, ""); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		fmt.Fprintf(out, "[context: could not summarize the conversation: %s]\n", termsafe.Text(err.Error()))
+		a.emitText(EventContext, "could not summarize the conversation: "+err.Error())
 	}
 	return nil
 }
@@ -232,14 +230,14 @@ func (a *Agent) wouldFill(specs []provider.ToolSpec, limit, pct int) bool {
 
 // compactToRetry compacts after a request didn't fit, so it can be sent again. It reports whether it
 // compacted.
-func (a *Agent) compactToRetry(ctx context.Context, out io.Writer) bool {
+func (a *Agent) compactToRetry(ctx context.Context) bool {
 	keepFrom, _, err := a.planCompaction()
 	if err == nil {
-		err = a.summarize(ctx, out, keepFrom, "")
+		err = a.summarize(ctx, keepFrom, "")
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			fmt.Fprintf(out, "\n[context: could not summarize the conversation: %s]\n", termsafe.Text(err.Error()))
+			a.emitText(EventContext, "could not summarize the conversation: "+err.Error())
 		}
 		return false
 	}
@@ -248,7 +246,7 @@ func (a *Agent) compactToRetry(ctx context.Context, out io.Writer) bool {
 
 // summarize asks the model for a summary of the conversation before message keepFrom and appends the
 // compaction marker. It doesn't record it: the caller's next flush does.
-func (a *Agent) summarize(ctx context.Context, out io.Writer, keepFrom int, focus string) error {
+func (a *Agent) summarize(ctx context.Context, keepFrom int, focus string) error {
 	from := a.liveFrom()
 	prev, _ := a.lastCompaction()
 	var old []chat.Message
@@ -283,7 +281,7 @@ func (a *Agent) summarize(ctx context.Context, out io.Writer, keepFrom int, focu
 		Messages: []chat.Message{{Role: chat.RoleUser, Blocks: []chat.Block{chat.Text{Text: prompt}}}},
 	}
 
-	fmt.Fprint(out, "\n[context: summarizing the earlier conversation to make room...]\n")
+	a.emitText(EventContext, "summarizing the earlier conversation to make room...")
 	summary, err := a.complete(ctx, req)
 	if err != nil {
 		return err
@@ -311,7 +309,7 @@ func (a *Agent) summarize(ctx context.Context, out io.Writer, keepFrom int, focu
 	if len(ids) > 0 && a.ForgetOutputs != nil {
 		a.ForgetOutputs(ids)
 	}
-	fmt.Fprintf(out, "[context: replaced %d earlier message(s) with a summary; now %s]\n", len(old), a.ContextUse())
+	a.emitText(EventContext, fmt.Sprintf("replaced %d earlier message(s) with a summary; now %s", len(old), a.ContextUse()))
 	return nil
 }
 

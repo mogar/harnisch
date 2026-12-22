@@ -182,7 +182,7 @@ func (r *repl) compact(focus string) error {
 		case <-done:
 		}
 	}()
-	return r.agent.Compact(ctx, focus, r.out)
+	return r.agent.Compact(ctx, focus) // its progress is shown through the agent's events
 }
 
 func (r *repl) grants(string) error {

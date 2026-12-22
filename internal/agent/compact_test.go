@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -152,8 +151,8 @@ func TestCompactReplacesEarlierConversation(t *testing.T) {
 	var forgotten []string
 	a.ForgetOutputs = func(ids []string) { forgotten = append(forgotten, ids...) }
 
-	var out bytes.Buffer
-	if err := a.Compact(context.Background(), "the tests", &out); err != nil {
+	events := record(a)
+	if err := a.Compact(context.Background(), "the tests"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -187,8 +186,8 @@ func TestCompactReplacesEarlierConversation(t *testing.T) {
 	if len(rec.msgs) != 7 || len(rec.usage) != 1 || a.Usage.OutputTokens != 5 {
 		t.Errorf("recorded %d messages and %d usage rows; usage %+v", len(rec.msgs), len(rec.usage), a.Usage)
 	}
-	if !strings.Contains(out.String(), "replaced 5 earlier message(s)") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(events.joined(EventContext), "replaced 5 earlier message(s)") {
+		t.Errorf("output = %q", events.joined(EventContext))
 	}
 
 	// The marker survives the store's JSON round trip, so a resumed session sees the same window.
@@ -211,8 +210,8 @@ func TestTurnCompactsWhenTrimmingIsNotEnough(t *testing.T) {
 	limit := (requestBytes("", nil, msgs) + 20) * 100 / 80
 	a, p := compactAgent(msgs, limit, answer("SUMMARY"), answer("done"))
 
-	var out bytes.Buffer
-	if err := a.Turn(context.Background(), "next", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(context.Background(), "next"); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.reqs) != 2 || p.reqs[0].System != summarySystem {
@@ -228,8 +227,8 @@ func TestTurnCompactsWhenTrimmingIsNotEnough(t *testing.T) {
 	if got := a.Messages[len(a.Messages)-1].TextContent(); got != "done" {
 		t.Errorf("last message = %q", got)
 	}
-	if !strings.Contains(out.String(), "summarizing the earlier conversation") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(events.joined(EventContext), "summarizing the earlier conversation") {
+		t.Errorf("output = %q", events.joined(EventContext))
 	}
 	if use := a.ContextUse(); use.Tokens*100 >= use.Limit*tuning.TrimTo {
 		t.Errorf("after compacting the context is %s", use)
@@ -248,8 +247,8 @@ func TestOverflowCompactsAndRetries(t *testing.T) {
 		answer("done"),
 	)
 
-	var out bytes.Buffer
-	if err := a.Turn(context.Background(), "next", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(context.Background(), "next"); err != nil {
 		t.Fatal(err)
 	}
 	if p.calls != 3 || p.reqs[1].System != summarySystem {
@@ -263,13 +262,13 @@ func TestOverflowCompactsAndRetries(t *testing.T) {
 	if got := a.Messages[len(a.Messages)-1].TextContent(); got != "done" {
 		t.Errorf("last message = %q", got)
 	}
-	if !strings.Contains(out.String(), "doesn't fit") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(events.joined(EventContext), "doesn't fit") {
+		t.Errorf("output = %q", events.joined(EventContext))
 	}
 
 	// With nothing to summarize, the overflow is reported as before.
 	a, _ = compactAgent(nil, limit, []provider.Event{{Kind: provider.EventDone, Stop: provider.StopContextWindow}})
-	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); !errors.Is(err, provider.ErrContextWindow) {
+	if err := a.Turn(context.Background(), "hi"); !errors.Is(err, provider.ErrContextWindow) {
 		t.Errorf("err = %v", err)
 	}
 }

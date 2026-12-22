@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,11 +122,11 @@ func TestPlainTextTurn(t *testing.T) {
 	defer srv.Close()
 
 	a := newTestAgent(t, srv, t.TempDir())
-	var out bytes.Buffer
-	if err := a.Turn(context.Background(), "hi", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(context.Background(), "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); got != "Hello world." {
+	if got := events.joined(EventText); got != "Hello world." {
 		t.Errorf("streamed output = %q", got)
 	}
 	if len(a.Messages) != 2 {
@@ -167,7 +166,7 @@ func TestPromptForwardedToOllama(t *testing.T) {
 	defer srv.Close()
 
 	a := newTestAgent(t, srv, t.TempDir())
-	if err := a.Turn(context.Background(), "Tell me a joke", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "Tell me a joke"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -185,9 +184,17 @@ func TestToolCallRoundTrip(t *testing.T) {
 	defer srv.Close()
 
 	a := newTestAgent(t, srv, dir)
-	var out bytes.Buffer
-	if err := a.Turn(context.Background(), "what's in hello.txt?", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(context.Background(), "what's in hello.txt?"); err != nil {
 		t.Fatal(err)
+	}
+	// The call is reported before it runs and its outcome after, with what the model is sent.
+	if got := events.kinds(); len(got) != 2 || got[0] != EventToolCall || got[1] != EventToolResult {
+		t.Fatalf("event kinds = %v, want a tool call then its result", got)
+	}
+	if call, res := events.events[0], events.events[1]; call.Call.Name != "read_file" || res.Call.ID != call.Call.ID ||
+		res.Denied || res.Result.IsError || !strings.Contains(res.Result.Content, "line one") {
+		t.Errorf("tool events = %+v", events.events)
 	}
 
 	// user, assistant(tool_use), user(tool_result), assistant(text)
@@ -218,7 +225,7 @@ func TestUnknownToolIsReportedNotFatal(t *testing.T) {
 	defer srv.Close()
 
 	a := newTestAgent(t, srv, t.TempDir())
-	if err := a.Turn(context.Background(), "go", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "go"); err != nil {
 		t.Fatal(err)
 	}
 	res := a.Messages[2].Blocks[0].(chat.ToolResult)
@@ -236,7 +243,7 @@ func TestRootConfinement(t *testing.T) {
 	defer srv.Close()
 
 	a := newTestAgent(t, srv, dir)
-	if err := a.Turn(context.Background(), "read passwd", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "read passwd"); err != nil {
 		t.Fatal(err)
 	}
 	res := a.Messages[2].Blocks[0].(chat.ToolResult)
@@ -255,7 +262,7 @@ func TestWriteApproved(t *testing.T) {
 
 	p := &scriptedPrompter{answers: []permissions.Answer{{Choice: permissions.AllowOnce}}}
 	a := newTestAgent(t, srv, dir, p)
-	if err := a.Turn(context.Background(), "make a file", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "make a file"); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.prompts) != 1 || p.prompts[0].Tool != "create_file" {
@@ -279,7 +286,7 @@ func TestWriteDeniedIsReportedNotFatal(t *testing.T) {
 
 	p := &scriptedPrompter{answers: []permissions.Answer{{Choice: permissions.Deny, Reason: "not now"}}}
 	a := newTestAgent(t, srv, dir, p)
-	if err := a.Turn(context.Background(), "make a file", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "make a file"); err != nil {
 		t.Fatal(err)
 	}
 	res := toolResults(t, a, 2)
@@ -305,7 +312,7 @@ func TestInterruptedPromptStopsTurn(t *testing.T) {
 
 	p := &scriptedPrompter{err: permissions.ErrInterrupted}
 	a := newTestAgent(t, srv, dir, p)
-	err := a.Turn(context.Background(), "make files", &bytes.Buffer{})
+	err := a.Turn(context.Background(), "make files")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Turn error = %v, want one wrapping context.Canceled", err)
 	}
@@ -336,7 +343,7 @@ func TestNilPermissionsDeniesTools(t *testing.T) {
 
 	a := newTestAgent(t, srv, dir)
 	a.Permissions = nil
-	if err := a.Turn(context.Background(), "read it", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "read it"); err != nil {
 		t.Fatal(err)
 	}
 	if res := toolResults(t, a, 2); len(res) != 1 || !res[0].IsError {
@@ -382,7 +389,7 @@ func TestCancellationSettlesToolUses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancelled before the turn even starts
 
-	_ = a.Turn(ctx, "go", &bytes.Buffer{})
+	_ = a.Turn(ctx, "go")
 
 	// Whatever happened, no tool_use may be left without a matching result.
 	uses, results := 0, 0
@@ -439,7 +446,7 @@ func TestRefusalStoresNothing(t *testing.T) {
 		{Kind: provider.EventTextDelta, Text: "Sure, "},
 		{Kind: provider.EventDone, Stop: provider.StopRefusal, Text: "category cyber"},
 	})
-	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	err := a.Turn(context.Background(), "hi")
 	if err == nil || !strings.Contains(err.Error(), "declined") || !strings.Contains(err.Error(), "cyber") {
 		t.Fatalf("err = %v", err)
 	}
@@ -453,7 +460,7 @@ func TestMaxTokensDoesNotRunToolCall(t *testing.T) {
 		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "create_file", Input: json.RawMessage(`{"path":"x.txt"}`)}},
 		{Kind: provider.EventDone, Stop: provider.StopMaxTokens},
 	})
-	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	err := a.Turn(context.Background(), "hi")
 	if err == nil || !strings.Contains(err.Error(), "token limit") {
 		t.Fatalf("err = %v", err)
 	}
@@ -468,7 +475,7 @@ func TestFallbackModelIsRecorded(t *testing.T) {
 		{Kind: provider.EventBlock, Block: chat.Text{Text: "hi"}},
 		{Kind: provider.EventDone, Stop: provider.StopEndTurn, Model: "other-model"},
 	})
-	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.Messages[1].Model; got != "other-model" {
@@ -483,7 +490,7 @@ func TestInterruptedStreamKeepsShownText(t *testing.T) {
 		{Kind: provider.EventTextDelta, Text: "answer"},
 		{Kind: provider.EventError, Err: errors.New("connection reset")},
 	})
-	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err == nil {
+	if err := a.Turn(context.Background(), "hi"); err == nil {
 		t.Fatal("want error")
 	}
 	if len(a.Messages) != 2 || a.Messages[1].TextContent() != "partial answer" {
@@ -525,7 +532,7 @@ func TestRecorderSavesEachStep(t *testing.T) {
 	a := newTestAgent(t, srv, root)
 	rec := &memRecorder{}
 	a.Recorder = rec
-	if err := a.Turn(context.Background(), "read it", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "read it"); err != nil {
 		t.Fatal(err)
 	}
 	// user, assistant(tool call), user(result), assistant(answer)
@@ -550,7 +557,7 @@ func TestRecorderSavesInterruptedTurn(t *testing.T) {
 	a.Recorder = rec
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // even with ctx cancelled, the turn so far is saved
-	a.Turn(ctx, "hi", &bytes.Buffer{})
+	a.Turn(ctx, "hi")
 	if len(rec.msgs) != 2 {
 		t.Errorf("recorded %d messages, want 2", len(rec.msgs))
 	}
@@ -563,11 +570,11 @@ func TestRecorderFailureIsReportedAndRetried(t *testing.T) {
 	)
 	rec := &memRecorder{fail: errors.New("disk full")}
 	a.Recorder = rec
-	if err := a.Turn(context.Background(), "a", &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "disk full") {
+	if err := a.Turn(context.Background(), "a"); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("err = %v", err)
 	}
 	rec.fail = nil
-	if err := a.Turn(context.Background(), "b", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "b"); err != nil {
 		t.Fatal(err)
 	}
 	if len(rec.msgs) != 4 {
@@ -584,7 +591,7 @@ func TestResumeDoesNotReRecord(t *testing.T) {
 	rec := &memRecorder{msgs: append([]chat.Message(nil), prior...)}
 	a.Recorder = rec
 	a.Resume(prior)
-	if err := a.Turn(context.Background(), "again", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "again"); err != nil {
 		t.Fatal(err)
 	}
 	if len(rec.msgs) != 4 {
@@ -622,7 +629,7 @@ func TestAuditRecordsEveryDecision(t *testing.T) {
 	a := newTestAgent(t, srv, dir, p)
 	aud := &memAuditor{}
 	a.Auditor = aud
-	if err := a.Turn(context.Background(), "go", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "go"); err != nil {
 		t.Fatal(err)
 	}
 	if len(aud.records) != 2 {
@@ -650,7 +657,7 @@ func TestAuditFailureBlocksToolAndStopsTurn(t *testing.T) {
 	p := &scriptedPrompter{answers: []permissions.Answer{{Choice: permissions.AllowOnce}}}
 	a := newTestAgent(t, srv, dir, p)
 	a.Auditor = &memAuditor{fail: errors.New("disk full")}
-	err := a.Turn(context.Background(), "go", &bytes.Buffer{})
+	err := a.Turn(context.Background(), "go")
 	if err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("err = %v, want audit failure", err)
 	}
@@ -671,7 +678,7 @@ func TestAuditRecordsInterruptedPrompt(t *testing.T) {
 	a := newTestAgent(t, srv, dir, &scriptedPrompter{err: permissions.ErrInterrupted})
 	aud := &memAuditor{}
 	a.Auditor = aud
-	if err := a.Turn(context.Background(), "go", &bytes.Buffer{}); !errors.Is(err, permissions.ErrInterrupted) {
+	if err := a.Turn(context.Background(), "go"); !errors.Is(err, permissions.ErrInterrupted) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(aud.records) != 1 || aud.records[0].Verdict.Basis != permissions.BasisPromptFailed {
@@ -679,25 +686,31 @@ func TestAuditRecordsInterruptedPrompt(t *testing.T) {
 	}
 }
 
-func TestOutputIsEscapedForTheTerminal(t *testing.T) {
+// Events carry text exactly as the model and provider sent it; escaping it for display is the
+// frontend's job (see the terminal renderer), and the history keeps it as sent too.
+func TestEventsCarryRawText(t *testing.T) {
+	const text = "hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"
 	a := scriptedAgent(t, []provider.Event{
-		{Kind: provider.EventTextDelta, Text: "hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"},
+		{Kind: provider.EventTextDelta, Text: text},
+		{Kind: provider.EventThinkingDelta, Text: "hmm"},
 		{Kind: provider.EventWarning, Text: "careful\x1b[2J"},
-		{Kind: provider.EventBlock, Block: chat.Text{Text: "hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"}},
+		{Kind: provider.EventBlock, Block: chat.Text{Text: text}},
 		{Kind: provider.EventDone, Stop: provider.StopEndTurn},
 	})
-	var out bytes.Buffer
-	if err := a.Turn(context.Background(), "hi", &out); err != nil {
+	events := record(a)
+	if err := a.Turn(context.Background(), "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if strings.ContainsRune(out.String(), 0x1b) || strings.ContainsRune(out.String(), 0x07) {
-		t.Errorf("raw escape sequence reached the terminal: %q", out.String())
+	if got := events.joined(EventText); got != text {
+		t.Errorf("text = %q, want %q", got, text)
 	}
-	if !strings.Contains(out.String(), `\x1b]52`) || !strings.Contains(out.String(), "[warning: careful") {
-		t.Errorf("output = %q", out.String())
+	if got := events.joined(EventThinking); got != "hmm" {
+		t.Errorf("thinking = %q", got)
 	}
-	// The history keeps exactly what the model sent.
-	if got := a.Messages[1].TextContent(); !strings.Contains(got, "\x1b]52") {
+	if got := events.joined(EventWarning); got != "careful\x1b[2J" {
+		t.Errorf("warning = %q", got)
+	}
+	if got := a.Messages[1].TextContent(); got != text {
 		t.Errorf("history was altered: %q", got)
 	}
 }
@@ -707,7 +720,7 @@ func TestContextWindowStopsTurn(t *testing.T) {
 		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "create_file", Input: json.RawMessage(`{"path":"x.txt"`)}},
 		{Kind: provider.EventDone, Stop: provider.StopContextWindow},
 	})
-	err := a.Turn(context.Background(), "hi", &bytes.Buffer{})
+	err := a.Turn(context.Background(), "hi")
 	if !errors.Is(err, provider.ErrContextWindow) {
 		t.Fatalf("err = %v", err)
 	}
@@ -721,7 +734,7 @@ func TestStreamErrorOrphanReason(t *testing.T) {
 		{Kind: provider.EventBlock, Block: chat.ToolUse{ID: "t1", Name: "read_file", Input: json.RawMessage(`{"path":"x"}`)}},
 		{Kind: provider.EventError, Err: errors.New("connection reset")},
 	})
-	if err := a.Turn(context.Background(), "hi", &bytes.Buffer{}); err == nil {
+	if err := a.Turn(context.Background(), "hi"); err == nil {
 		t.Fatal("want error")
 	}
 	res := toolResults(t, a, 2)
@@ -737,13 +750,13 @@ func TestResetStartsOver(t *testing.T) {
 		[]provider.Event{{Kind: provider.EventBlock, Block: chat.Text{Text: "two"}}, {Kind: provider.EventDone, Stop: provider.StopEndTurn}},
 	)
 	a.Recorder = rec
-	if err := a.Turn(context.Background(), "first", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "first"); err != nil {
 		t.Fatal(err)
 	}
 	a.Reset()
 	next := &memRecorder{} // main points the recorder at a new session, which starts at message 0
 	a.Recorder = next
-	if err := a.Turn(context.Background(), "second", &bytes.Buffer{}); err != nil {
+	if err := a.Turn(context.Background(), "second"); err != nil {
 		t.Fatal(err)
 	}
 	if len(a.Messages) != 2 || a.Messages[0].TextContent() != "second" {
