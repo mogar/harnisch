@@ -10,19 +10,34 @@ import (
 	"github.com/mogar/harnisch/internal/store"
 )
 
-// recorder connects the agent to the store: it saves messages and writes the audit log. The session row
+// recorder connects an agent to the store: it saves messages and writes the audit log. The session row
 // is created on the first write, so starting and quitting without a turn leaves nothing behind.
+//
+// A subagent's recorder has a parent, the recorder of the session that started it; its session is
+// created as a child of the parent's, linked to the tool call parentCall.
 type recorder struct {
-	store *store.Store
-	root  string
-	id    string
+	store      *store.Store
+	root       string
+	id         string
+	parent     *recorder
+	parentCall string
 }
 
 func (r *recorder) ensure(ctx context.Context) error {
 	if r.id != "" {
 		return nil
 	}
-	id, err := r.store.Create(ctx, r.root)
+	var id string
+	var err error
+	if r.parent != nil {
+		// The subagent runs before the parent's tool call is saved, so the parent may not exist yet.
+		if err := r.parent.ensure(ctx); err != nil {
+			return err
+		}
+		id, err = r.store.CreateChild(ctx, r.parent.id, r.parentCall)
+	} else {
+		id, err = r.store.Create(ctx, r.root)
+	}
 	if err != nil {
 		return err
 	}

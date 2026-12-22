@@ -165,6 +165,13 @@ var migrations = []string{
 		PRIMARY KEY (project_root, tool, op)
 	) WITHOUT ROWID;
 	`,
+	`
+	-- A subagent's conversation is a session of its own, linked to the session and the tool call that
+	-- started it. Top-level sessions have no parent.
+	ALTER TABLE sessions ADD COLUMN parent_id TEXT REFERENCES sessions (id);
+	ALTER TABLE sessions ADD COLUMN parent_tool_use_id TEXT NOT NULL DEFAULT '';
+	CREATE INDEX sessions_by_parent ON sessions (parent_id);
+	`,
 }
 
 func (s *Store) migrate() error {
@@ -200,10 +207,14 @@ func (s *Store) migrate() error {
 type Session struct {
 	ID          string
 	ProjectRoot string
-	Title       string
-	Messages    int
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// ParentID is the session whose subagent this is, and ParentToolUseID the tool call that started it;
+	// both are empty for a top-level session.
+	ParentID        string
+	ParentToolUseID string
+	Title           string
+	Messages        int
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // Usage is the token accounting for one inference call.
@@ -222,6 +233,20 @@ func timestamp() string {
 
 // Create starts a new, empty session for a project and returns its ID.
 func (s *Store) Create(ctx context.Context, projectRoot string) (string, error) {
+	return s.create(ctx, projectRoot, nil, "")
+}
+
+// CreateChild starts a new, empty session for a subagent, started by tool call toolUseID of session
+// parentID, and returns its ID. It belongs to the parent's project.
+func (s *Store) CreateChild(ctx context.Context, parentID, toolUseID string) (string, error) {
+	parent, err := s.Get(ctx, parentID)
+	if err != nil {
+		return "", fmt.Errorf("parent session %s: %w", parentID, err)
+	}
+	return s.create(ctx, parent.ProjectRoot, parentID, toolUseID)
+}
+
+func (s *Store) create(ctx context.Context, projectRoot string, parentID any, toolUseID string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
@@ -229,8 +254,9 @@ func (s *Store) Create(ctx context.Context, projectRoot string) (string, error) 
 	id := hex.EncodeToString(b[:])
 	now := timestamp()
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, project_root, created_at, updated_at) VALUES (?, ?, ?, ?)`,
-		id, projectRoot, now, now); err != nil {
+		INSERT INTO sessions (id, project_root, parent_id, parent_tool_use_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		id, projectRoot, parentID, toolUseID, now, now); err != nil {
 		return "", fmt.Errorf("creating session: %w", err)
 	}
 	return id, nil
@@ -346,17 +372,24 @@ func (s *Store) Get(ctx context.Context, sessionID string) (Session, error) {
 	return sessions[0], nil
 }
 
-// List returns a project's sessions, most recently updated first.
+// List returns a project's top-level sessions, most recently updated first. Subagents' sessions are
+// left out; Children lists them.
 func (s *Store) List(ctx context.Context, projectRoot string, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	return s.query(ctx, `WHERE s.project_root = ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`, projectRoot, limit)
+	return s.query(ctx, `WHERE s.project_root = ? AND s.parent_id IS NULL
+		ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`, projectRoot, limit)
+}
+
+// Children returns the sessions of the subagents a session started, in the order they started.
+func (s *Store) Children(ctx context.Context, parentID string) ([]Session, error) {
+	return s.query(ctx, `WHERE s.parent_id = ? ORDER BY s.created_at, s.rowid`, parentID)
 }
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.project_root, s.title, s.created_at, s.updated_at,
+		SELECT s.id, s.project_root, COALESCE(s.parent_id, ''), s.parent_tool_use_id, s.title, s.created_at, s.updated_at,
 		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
 		FROM sessions s `+where, args...)
 	if err != nil {
@@ -367,7 +400,7 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Session
 	for rows.Next() {
 		var ss Session
 		var created, updated string
-		if err := rows.Scan(&ss.ID, &ss.ProjectRoot, &ss.Title, &created, &updated, &ss.Messages); err != nil {
+		if err := rows.Scan(&ss.ID, &ss.ProjectRoot, &ss.ParentID, &ss.ParentToolUseID, &ss.Title, &created, &updated, &ss.Messages); err != nil {
 			return nil, err
 		}
 		ss.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)

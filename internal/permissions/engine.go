@@ -11,6 +11,7 @@ import (
 // Policy, evaluated per access; a call runs only if every access is allowed:
 //
 //	read inside the workspace   → allow, unless the file is likely to hold secrets (see IsSecret)
+//	delegate to a subagent      → allow; the subagent's own calls are each checked against this policy
 //	write inside the workspace  → allow with a session or saved grant for the tool, otherwise ask (once,
 //	                              session, or remember for this workspace when a GrantStore is set);
 //	                              protected paths (see ProtectedReason) are never covered by a grant
@@ -53,9 +54,11 @@ func (c Choice) String() string {
 }
 
 // Prompt asks the user to approve the accesses of one tool call that policy didn't already allow.
-// Options lists the choices the user may pick from, in display order.
+// Options lists the choices the user may pick from, in display order. Agent is the label of the subagent
+// making the call (see WithAgent), or "" for the main agent; the model wrote it, so escape it to show it.
 type Prompt struct {
 	Tool     string
+	Agent    string
 	Accesses []Access
 	Options  []Choice
 }
@@ -225,7 +228,7 @@ func (e *Engine) Authorize(ctx context.Context, tool string, accesses []Access) 
 	}
 	options = append(options, Deny)
 
-	answer, err := e.prompter.Ask(ctx, Prompt{Tool: tool, Accesses: pending, Options: options})
+	answer, err := e.prompter.Ask(ctx, Prompt{Tool: tool, Agent: agentFrom(ctx), Accesses: pending, Options: options})
 	if err != nil {
 		v := denied(tool, pending, "the approval prompt failed")
 		v.Basis = BasisPromptFailed
@@ -281,6 +284,8 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 		rel, inside := relTo(e.workspace, a.Path)
 		switch {
 		case a.Op == OpRead && inside && !IsSecret(rel):
+			continue
+		case a.Op == OpDelegate && a.Path == "":
 			continue
 		case a.Op == OpWrite && inside && ProtectedReason(rel) == "":
 			if saved, ok := e.grants[Grant{Tool: tool, Op: OpWrite}]; ok {

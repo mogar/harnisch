@@ -75,3 +75,36 @@ func TestEditDropsReplacedLinesFromOtherViews(t *testing.T) {
 		t.Errorf("seen lines = %v, want 1-4 and 6-10", got)
 	}
 }
+
+// A subagent's tools use a fork of the Root: neither agent may edit lines only the other has read, and
+// an edit through one makes the other read the file again.
+func TestForkHasItsOwnReads(t *testing.T) {
+	root, _ := newWorkspace(t)
+	root.SetResultLimit(tuning.MinResultBytes)
+	writeFile(t, root, "f.txt", numbered(10))
+	sub := root.Fork()
+	if sub.Dir() != root.Dir() || sub.ResultLimit() != root.ResultLimit() {
+		t.Errorf("fork: dir %q limit %d, want %q %d", sub.Dir(), sub.ResultLimit(), root.Dir(), root.ResultLimit())
+	}
+	edit := func(r *Root, id, old, new string) error {
+		_, err := runAs(t, id, FindReplaceInFile{Root: r}, map[string]any{"path": "f.txt", "old_text": old, "new_text": new})
+		return err
+	}
+
+	if _, err := runAs(t, "sub-read", ReadFile{Root: sub}, map[string]any{"path": "f.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(root, "main-edit", "line 2\n", "two\n"); err == nil || !strings.Contains(err.Error(), "has not been read") {
+		t.Errorf("main agent edited a file only the subagent read: %v", err)
+	}
+
+	if _, err := runAs(t, "main-read", ReadFile{Root: root}, map[string]any{"path": "f.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(sub, "sub-edit", "line 3\n", "three\n"); err != nil {
+		t.Fatalf("subagent's edit of a file it read: %v", err)
+	}
+	if err := edit(root, "main-edit", "line 4\n", "four\n"); err == nil {
+		t.Error("main agent edited a file the subagent changed after it was read")
+	}
+}

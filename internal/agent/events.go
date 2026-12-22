@@ -31,6 +31,9 @@ type Event struct {
 	Call   chat.ToolUse    // EventToolCall, EventToolResult
 	Result chat.ToolResult // EventToolResult: what the model is sent
 	Denied bool            // EventToolResult: the user or the policy refused the call
+	// Agent is the label of the subagent the event comes from, or "" for the main agent. The model wrote
+	// it, so it too must be escaped.
+	Agent string
 }
 
 // emit reports an event to the frontend, if there is one.

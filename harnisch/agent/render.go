@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/agent"
+	"github.com/mogar/harnisch/internal/session"
 	"github.com/mogar/harnisch/internal/termsafe"
 )
 
@@ -26,22 +27,41 @@ func newRenderer(out io.Writer) *renderer {
 }
 
 // event shows one event. It has the signature of agent.Agent.Events.
+//
+// A subagent's events are indented under the call that started it. Its text isn't shown: its reply goes
+// to the main agent, which tells the user what matters.
 func (r *renderer) event(e agent.Event) {
+	indent := ""
+	if e.Agent != "" {
+		indent = "  "
+	}
 	switch e.Kind {
 	case agent.EventText:
-		r.write(termsafe.Text(e.Text))
+		if e.Agent == "" {
+			r.write(termsafe.Text(e.Text))
+		}
 	case agent.EventThinking:
 		// not shown yet
 	case agent.EventToolCall:
-		r.line(fmt.Sprintf("[tool call: %s %s]", termsafe.Strict(e.Call.Name), termsafe.Strict(clipJSON(e.Call.Input))))
+		if desc, mode, ok := session.SubagentCall(e.Call); ok {
+			r.line(indent + fmt.Sprintf("[subagent (%s): %s]", termsafe.Strict(mode), termsafe.Strict(desc)))
+			return
+		}
+		r.line(indent + fmt.Sprintf("[tool call: %s %s]", termsafe.Strict(e.Call.Name), termsafe.Strict(clipJSON(e.Call.Input))))
 	case agent.EventToolResult:
-		if e.Denied {
-			r.line("[denied]")
+		_, _, sub := session.SubagentCall(e.Call)
+		switch {
+		case e.Denied:
+			r.line(indent + "[denied]")
+		case sub && e.Result.IsError:
+			r.line(indent + "[subagent failed]")
+		case sub:
+			r.line(indent + "[subagent done]")
 		}
 	case agent.EventContext:
-		r.line("[context: " + termsafe.Text(e.Text) + "]")
+		r.line(indent + "[context: " + termsafe.Text(e.Text) + "]")
 	case agent.EventWarning:
-		r.warning(e.Text)
+		r.line(indent + "[warning: " + termsafe.Text(e.Text) + "]")
 	}
 }
 

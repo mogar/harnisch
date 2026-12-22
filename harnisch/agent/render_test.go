@@ -83,3 +83,33 @@ func TestClipJSON(t *testing.T) {
 		t.Errorf("clipJSON(long) = %q (%d bytes)", got, len(got))
 	}
 }
+
+// A subagent's start and end get lines of their own, its tool calls are indented under it, and its
+// text isn't shown: its reply goes to the main agent. Its description is the model's, so it is escaped.
+func TestRenderSubagent(t *testing.T) {
+	start := call("subagent", `{"description":"find \u001b[2Jit","prompt":"look for it everywhere"}`)
+	inner := call("read_file", `{"path":"a.go"}`)
+	sub := func(e agent.Event) agent.Event { e.Agent = "find it"; return e }
+	got := render(
+		text("Delegating."),
+		agent.Event{Kind: agent.EventToolCall, Call: start},
+		sub(agent.Event{Kind: agent.EventToolCall, Call: inner}),
+		sub(agent.Event{Kind: agent.EventToolResult, Call: inner, Denied: true}),
+		sub(text("I could not read it.")),
+		sub(agent.Event{Kind: agent.EventWarning, Text: "slow"}),
+		agent.Event{Kind: agent.EventToolResult, Call: start, Result: chat.ToolResult{Content: "I could not read it."}},
+		agent.Event{Kind: agent.EventToolCall, Call: start},
+		agent.Event{Kind: agent.EventToolResult, Call: start, Result: chat.ToolResult{IsError: true}},
+	)
+	want := "Delegating.\n" +
+		"[subagent (explore): find \\x1b[2Jit]\n" +
+		"  [tool call: read_file {\"path\":\"a.go\"}]\n" +
+		"  [denied]\n" +
+		"  [warning: slow]\n" +
+		"[subagent done]\n" +
+		"[subagent (explore): find \\x1b[2Jit]\n" +
+		"[subagent failed]\n"
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

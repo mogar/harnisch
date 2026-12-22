@@ -27,16 +27,19 @@ import (
 // DefaultSystemPrompt is the system prompt before any instructions files are added.
 const DefaultSystemPrompt = `You are a coding assistant operating inside a workspace directory.
 
-Use the provided tools to inspect files before answering questions about them.
+` + toolAdvice + `
+
+Answer concisely.`
+
+// toolAdvice is how to use the tools, for the main agent and subagents alike.
+const toolAdvice = `Use the provided tools to inspect files before answering questions about them.
 Do not guess at file contents. If a tool returns an error, read the error and
 adjust rather than repeating the same call.
 
 Your context window is limited, so spend it carefully. Find code with grep and
 read just the lines you need with read_file's offset and limit, rather than
 whole files. An edit's result shows the changed lines, so don't re-read a file
-to check an edit.
-
-Answer concisely.`
+to check an edit.`
 
 // limitsTimeout bounds the lookup of the model's limits at startup.
 const limitsTimeout = 15 * time.Second
@@ -73,6 +76,7 @@ type Info struct {
 	Bash            Bash
 	SavedGrants     int      // permission grants remembered for this workspace
 	Approvals       bool     // a prompter can ask the user to approve calls
+	Subagents       bool     // the model can hand tasks to subagents
 	Warnings        []string // problems that don't stop the session, worded for the user
 }
 
@@ -99,6 +103,12 @@ type Session struct {
 	engine   *permissions.Engine
 	recorder *recorder
 	events   func(agent.Event)
+	// sandbox is the bash tool's sandbox, or nil if bash is off or unavailable here.
+	sandbox *sandbox.Config
+	// instructions is the instructions files' part of the system prompt, which subagents get too.
+	instructions string
+	// subUsage is the tokens subagents have used since the session (or the last Reset) started.
+	subUsage provider.Usage
 
 	mu sync.Mutex // held while the agent is in use
 }
@@ -200,33 +210,52 @@ func (s *Session) newProvider(ctx context.Context) provider.Provider {
 	}
 }
 
-// newTools builds the tools. The bash tool only exists if the sandbox works here; commands never run
-// unsandboxed.
+// newTools builds the main agent's tools. The bash tool only exists if the sandbox works here; commands
+// never run unsandboxed.
 func (s *Session) newTools(ctx context.Context) (*tool.Registry, error) {
-	root := s.root
-	tools := []tool.Tool{
-		tool.ReadFile{Root: root},
-		tool.ListDir{Root: root},
-		tool.FindReplaceInFile{Root: root},
-		tool.Grep{Root: root},
-		tool.CreateFile{Root: root},
-	}
 	if s.cfg.Bash.Enabled {
-		home, err := sandbox.HomeFor(root.Dir())
+		home, err := sandbox.HomeFor(s.root.Dir())
 		if err != nil {
 			return nil, err
 		}
-		sbx := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network}
+		sbx := sandbox.Config{Workspace: s.root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network}
 		if err := sbx.Check(ctx); err != nil {
 			s.info.Bash.Unavailable = err.Error()
 		} else {
-			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: func(msg string) {
-				s.emit(agent.Event{Kind: agent.EventWarning, Text: msg})
-			}})
+			s.sandbox = &sbx
 			s.info.Bash.Enabled = true
 			s.info.Bash.Network = s.cfg.Bash.Network
 		}
 	}
+	tools := s.tools(s.root, false, s.emit)
+	if s.cfg.Subagents.Enabled {
+		tools = append(tools, subagentTool{s: s})
+		s.info.Subagents = true
+	}
+	return newRegistry(tools)
+}
+
+// tools returns the file tools, and bash if it is available, working on root. readOnly leaves out every
+// tool that can change anything. emit reports the bash tool's warnings.
+func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) []tool.Tool {
+	tools := []tool.Tool{
+		tool.ReadFile{Root: root},
+		tool.ListDir{Root: root},
+		tool.Grep{Root: root},
+	}
+	if readOnly {
+		return tools
+	}
+	tools = append(tools, tool.FindReplaceInFile{Root: root}, tool.CreateFile{Root: root})
+	if s.sandbox != nil {
+		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, Warn: func(msg string) {
+			emit(agent.Event{Kind: agent.EventWarning, Text: msg})
+		}})
+	}
+	return tools
+}
+
+func newRegistry(tools []tool.Tool) (*tool.Registry, error) {
 	registry := tool.NewRegistry()
 	for _, t := range tools {
 		if err := registry.Register(t); err != nil {
@@ -253,6 +282,9 @@ func (s *Session) load(ctx context.Context, st *store.Store, id string) ([]chat.
 		return nil, fmt.Errorf("session %s: %w", id, err)
 	}
 	// Stored tool calls and results refer to paths in that session's workspace.
+	if sess.ParentID != "" {
+		return nil, fmt.Errorf("session %s is a subagent's conversation; resume session %s, which started it", id, sess.ParentID)
+	}
 	if sess.ProjectRoot != s.root.Dir() {
 		return nil, fmt.Errorf("session %s belongs to workspace %s; run with -root %s", id, sess.ProjectRoot, sess.ProjectRoot)
 	}
@@ -268,6 +300,7 @@ func (s *Session) load(ctx context.Context, st *store.Store, id string) ([]chat.
 func (s *Session) loadSystem() Reload {
 	if !s.cfg.Instructions.AgentsMD {
 		s.agent.System = DefaultSystemPrompt
+		s.instructions = ""
 		return Reload{}
 	}
 	opts := instructions.Options{
@@ -278,7 +311,8 @@ func (s *Session) loadSystem() Reload {
 		opts.UserFile = path
 	}
 	ins, warns := instructions.Load(opts)
-	s.agent.System = DefaultSystemPrompt + ins.Prompt()
+	s.instructions = ins.Prompt()
+	s.agent.System = DefaultSystemPrompt + s.instructions
 	return Reload{Instructions: ins.Summary(), Warnings: warns}
 }
 
@@ -322,6 +356,7 @@ func (s *Session) Reset() (previous string, r Reload, err error) {
 	}
 	defer s.mu.Unlock()
 	s.agent.Reset()
+	s.subUsage = provider.Usage{}
 	s.root.ForgetSeen()
 	previous = s.recorder.id
 	s.recorder.id = "" // the next message creates a new session
@@ -335,11 +370,20 @@ func (s *Session) ID() string {
 	return s.recorder.id
 }
 
-// Usage returns the tokens used since the session (or the last Reset) started.
+// Usage returns the tokens used since the session (or the last Reset) started, subagents' included.
 func (s *Session) Usage() provider.Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.agent.Usage
+	return addUsage(s.agent.Usage, s.subUsage)
+}
+
+func addUsage(a, b provider.Usage) provider.Usage {
+	return provider.Usage{
+		InputTokens:      a.InputTokens + b.InputTokens,
+		OutputTokens:     a.OutputTokens + b.OutputTokens,
+		CacheReadTokens:  a.CacheReadTokens + b.CacheReadTokens,
+		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
+	}
 }
 
 // ContextUse returns how full the model's context window is.

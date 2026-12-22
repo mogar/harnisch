@@ -26,6 +26,8 @@ go build -o bin/agent ./harnisch/agent
 - `internal/session/`: one live conversation. `session.New` builds the provider, tools, sandbox,
   permission engine and instructions from the settings and connects them to the store; frontends call
   its methods (`Send`, `Compact`, `Reset`, ...) and get progress as events and startup state as `Info`.
+  `subagent.go` is the subagent tool: a second `agent.Agent` sharing the session's provider and
+  permission engine, with its own forked `tool.Root` and a child session in the store.
 - `internal/agent/`: the loop, context accounting, trimming and compaction. It never writes to the
   terminal: it reports what happens as `Event`s (`events.go`), with text as produced, and each frontend
   renders them. The terminal's renderer is `harnisch/agent/render.go`.
@@ -45,6 +47,8 @@ go build -o bin/agent ./harnisch/agent
 Breaking any of these is a security bug, even if every test passes.
 
 - A tool resolves its paths in `Prepare` and reports them as `Accesses`. `Run` may touch only those.
+  The one exception is the subagent tool, whose `Run` touches nothing itself: each call its agent
+  makes goes through the same engine and audit log. A subagent never gets a tool the main agent lacks.
 - The permission decision is written to the audit log before the tool runs; if the write fails, the
   tool doesn't run.
 - Commands never run outside the sandbox. If bubblewrap doesn't work, the bash tool is disabled.

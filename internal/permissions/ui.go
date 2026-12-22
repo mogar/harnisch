@@ -75,7 +75,11 @@ func (p *TerminalPrompter) Ask(ctx context.Context, pr Prompt) (Answer, error) {
 }
 
 func (p *TerminalPrompter) render(pr Prompt) {
-	fmt.Fprintf(p.out, "Allow %s to:\n", pr.Tool)
+	if pr.Agent != "" {
+		fmt.Fprintf(p.out, "Allow %s, for subagent \"%s\", to:\n", pr.Tool, termsafe.Strict(pr.Agent))
+	} else {
+		fmt.Fprintf(p.out, "Allow %s to:\n", pr.Tool)
+	}
 	if len(pr.Accesses) == 0 {
 		fmt.Fprintln(p.out, "  (the tool did not say what it will access)")
 	}

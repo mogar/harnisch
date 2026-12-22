@@ -345,3 +345,39 @@ func TestOpenPathWithURICharacters(t *testing.T) {
 		}
 	}
 }
+
+// A subagent's session belongs to its parent: it is left out of List, so -continue never resumes it,
+// and Children finds it.
+func TestChildSessions(t *testing.T) {
+	s, _ := openTemp(t)
+	parent, err := s.Create(ctx, "/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := s.CreateChild(ctx, parent, "call_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ctx, child, 0, conversation()[:1], []Usage{{Provider: "ollama", InputTokens: 5}}); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.List(ctx, "/w", 10)
+	if err != nil || len(list) != 1 || list[0].ID != parent || list[0].ParentID != "" {
+		t.Errorf("List = %+v, %v; want only the parent", list, err)
+	}
+	got, err := s.Get(ctx, child)
+	if err != nil || got.ParentID != parent || got.ParentToolUseID != "call_1" || got.ProjectRoot != "/w" || got.Messages != 1 {
+		t.Errorf("Get(child) = %+v, %v", got, err)
+	}
+	kids, err := s.Children(ctx, parent)
+	if err != nil || len(kids) != 1 || kids[0].ID != child {
+		t.Errorf("Children = %+v, %v", kids, err)
+	}
+	if _, err := s.CreateChild(ctx, "missing", "call_2"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("child of a missing session: %v", err)
+	}
+	if err := s.AddAudit(ctx, AuditEntry{SessionID: child, ProjectRoot: "/w", Event: AuditDecision, Basis: "policy"}); err != nil {
+		t.Errorf("audit in a child session: %v", err)
+	}
+}

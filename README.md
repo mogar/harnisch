@@ -57,6 +57,7 @@ network = true
 | `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
 | `bash.enabled`, `bash.network` | `-no-bash`, `-sandbox-net` | `true`, `false` |
 | `instructions.agents_md` | `-no-agents-md` | `true` |
+| `subagents.enabled`, `subagents.max_turns` | | `true`, `30` |
 
 An unknown or misspelt setting is an error, not ignored. `-config <path>` reads another file, and
 `-config off` uses only the defaults and flags.
@@ -112,6 +113,37 @@ a private (0600) SQLite file. Keep it on a local disk, not a network share.
 `/session` prints the current session ID, and `/new` starts a new session without restarting. Messages are append-only (enforced by the schema), and
 each loop step is saved in a single transaction. After resuming, files must be re-read before
 they can be edited.
+
+## Subagents
+
+The model can hand a self-contained task to a subagent with the `subagent` tool. A subagent starts
+with a fresh context: it sees the task the model wrote for it, the system prompt and your AGENTS.md
+files, but not the conversation. It works with its own tools and returns only its final reply. A search
+that reads twenty files then takes up the room of one answer in the main conversation.
+
+There are two modes:
+
+* `explore` (the default) has only `read_file`, `list_dir` and `grep`, so it can't change anything.
+* `general` has the main agent's tools, bash included if it is on.
+
+A subagent can't start another subagent.
+
+Its tool calls go through the same permission checks and the same audit log as the main agent's.
+Grants apply to both. A prompt from a subagent names it (`Allow create_file, for subagent "fix the
+tests", to:`), and Ctrl-C at that prompt stops the whole turn. Starting a subagent needs no approval,
+since it can do nothing the main agent couldn't: it is logged as a `delegate` decision.
+
+In the terminal a subagent's tool calls are shown indented under `[subagent (explore): ...]`. Its
+replies aren't shown, since they go to the main agent. A subagent has its own record of what it has
+read. The main agent must read a file itself before editing it, and must read it again after a
+subagent has changed it.
+
+Each subagent's conversation is saved as a session of its own, linked to the session and the tool call
+that started it, and its decisions appear in `-audit` under that session's ID. `-sessions` and
+`-continue` skip these sessions, and `-resume` refuses them. `/usage` includes subagents' tokens.
+
+A subagent stops after `subagents.max_turns` responses, and the model is told why. Set
+`subagents.enabled = false` to turn subagents off.
 
 ## Permissions
 

@@ -2,7 +2,10 @@
 // a list of Accesses; the engine evaluates those against the workspace and the user's grants.
 package permissions
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // Op is the kind of operation an Access performs.
 type Op int
@@ -12,6 +15,9 @@ const (
 	OpWrite             // creates or modifies a file; implies read
 	OpExec              // runs a command whose effects can't be described statically
 	OpNetwork           // talks to the network
+	// OpDelegate hands a task to a subagent. It touches nothing itself: every tool call the subagent
+	// makes is authorized and audited on its own, so policy allows it without asking.
+	OpDelegate
 )
 
 func (o Op) String() string {
@@ -24,6 +30,8 @@ func (o Op) String() string {
 		return "exec"
 	case OpNetwork:
 		return "network"
+	case OpDelegate:
+		return "delegate"
 	default:
 		return fmt.Sprintf("op(%d)", int(o))
 	}
@@ -48,10 +56,25 @@ func (a Access) String() string {
 
 // ParseOp is the inverse of Op.String for the named operations.
 func ParseOp(s string) (Op, bool) {
-	for _, o := range []Op{OpRead, OpWrite, OpExec, OpNetwork} {
+	for _, o := range []Op{OpRead, OpWrite, OpExec, OpNetwork, OpDelegate} {
 		if o.String() == s {
 			return o, true
 		}
 	}
 	return 0, false
+}
+
+// agentKey is the context key for the label of the subagent making a tool call.
+type agentKey struct{}
+
+// WithAgent returns a context for authorizing the tool calls of the subagent with the given label, so a
+// prompt can tell the user who is asking.
+func WithAgent(ctx context.Context, label string) context.Context {
+	return context.WithValue(ctx, agentKey{}, label)
+}
+
+// agentFrom returns the label set by WithAgent, or "" for the main agent.
+func agentFrom(ctx context.Context) string {
+	label, _ := ctx.Value(agentKey{}).(string)
+	return label
 }

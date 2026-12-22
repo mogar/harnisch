@@ -44,6 +44,13 @@ func NewRoot(dir string) (*Root, error) {
 	return &Root{dir: realDir, seen: seenFiles{files: make(map[string]*seenFile)}}, nil
 }
 
+// Fork returns a Root for the same workspace and result limit that records what another model has read:
+// a subagent's tools use one, so neither agent can edit lines only the other has seen. An edit through
+// either changes the file, so the other must read it again before editing it.
+func (r *Root) Fork() *Root {
+	return &Root{dir: r.dir, seen: seenFiles{files: make(map[string]*seenFile)}, resultLimit: r.resultLimit}
+}
+
 func (r *Root) Dir() string {
 	return r.dir
 }
@@ -159,7 +166,8 @@ func WithCallID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, callIDKey{}, id)
 }
 
-func callID(ctx context.Context) string {
+// CallID returns the ID of the tool call being run, as set by WithCallID, or "" if unknown.
+func CallID(ctx context.Context) string {
 	id, _ := ctx.Value(callIDKey{}).(string)
 	return id
 }
@@ -484,7 +492,7 @@ func (rf ReadFile) Prepare(input json.RawMessage) (Call, error) {
 			return "", fmt.Errorf("offset %d is past the end of the file, which has %d lines", from, n)
 		}
 		out, shownFrom, shownTo := render(string(data), from, params.Limit, rf.Root.budget())
-		rf.Root.markSeen(resolvedPath, data, callID(ctx), shownFrom, shownTo)
+		rf.Root.markSeen(resolvedPath, data, CallID(ctx), shownFrom, shownTo)
 		return out, nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
 }
@@ -638,7 +646,7 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 		// Unchanged lines the model saw before are still known to it, at their new positions, and so are
 		// the lines shown around the changes.
 		snippet, shown := renderEdits(newData, spans, fr.Root.budget())
-		fr.Root.markEdited(resolvedPath, []byte(newData), spans, callID(ctx), shown)
+		fr.Root.markEdited(resolvedPath, []byte(newData), spans, CallID(ctx), shown)
 		changes := "1 change"
 		if len(spans) > 1 {
 			changes = fmt.Sprintf("%d changes", len(spans))
@@ -1028,7 +1036,7 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 		if err := writeAtomic(resolvedPath, []byte(params.Contents)); err != nil {
 			return "", fmt.Errorf("failed to write file: %w", err)
 		}
-		cf.Root.markWritten(resolvedPath, []byte(params.Contents), callID(ctx))
+		cf.Root.markWritten(resolvedPath, []byte(params.Contents), CallID(ctx))
 		verb := "Created"
 		if overwrite {
 			verb = "Overwrote"

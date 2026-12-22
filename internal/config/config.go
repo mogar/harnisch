@@ -42,6 +42,7 @@ type Config struct {
 	Sessions     Sessions     `toml:"sessions"`
 	Bash         Bash         `toml:"bash"`
 	Instructions Instructions `toml:"instructions"`
+	Subagents    Subagents    `toml:"subagents"`
 }
 
 type Ollama struct {
@@ -71,6 +72,14 @@ type Instructions struct {
 	AgentsMD bool `toml:"agents_md" comment:"Load instructions from AGENTS.md files."`
 }
 
+type Subagents struct {
+	Enabled  bool `toml:"enabled" comment:"Let the model hand tasks to subagents, which work in a fresh context and report back.\nTheir tool calls need the same approvals as the model's own."`
+	MaxTurns int  `toml:"max_turns" comment:"Most model responses one subagent may take before it is stopped."`
+}
+
+// MaxSubagentTurns is the highest subagents.max_turns allowed.
+const MaxSubagentTurns = 200
+
 // Default returns the settings used when neither the file nor a flag sets them.
 func Default() Config {
 	return Config{
@@ -84,6 +93,7 @@ func Default() Config {
 		Anthropic:    Anthropic{Effort: "high", Fallbacks: true},
 		Bash:         Bash{Enabled: true},
 		Instructions: Instructions{AgentsMD: true},
+		Subagents:    Subagents{Enabled: true, MaxTurns: 30},
 	}
 }
 
@@ -186,6 +196,9 @@ func (c *Config) Validate() error {
 	}
 	if db := c.Sessions.DB; db != "" && db != "off" && !filepath.IsAbs(db) && !strings.HasPrefix(db, "~/") {
 		bad("sessions.db %q must be an absolute path, start with ~/, or be \"off\"", db)
+	}
+	if c.Subagents.MaxTurns < 1 || c.Subagents.MaxTurns > MaxSubagentTurns {
+		bad("subagents.max_turns (%d) must be between 1 and %d", c.Subagents.MaxTurns, MaxSubagentTurns)
 	}
 	return errors.Join(errs...)
 }

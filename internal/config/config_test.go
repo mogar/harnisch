@@ -116,6 +116,8 @@ func TestValidate(t *testing.T) {
 		"can't be negative":  func(c *Config) { c.Ollama.NumCtx = -1 },
 		"anthropic.effort":   func(c *Config) { c.Anthropic.Effort = "huge" },
 		"sessions.db":        func(c *Config) { c.Sessions.DB = "relative/sessions.db" },
+		"max_turns (0)":      func(c *Config) { c.Subagents.MaxTurns = 0 },
+		"max_turns (201)":    func(c *Config) { c.Subagents.MaxTurns = MaxSubagentTurns + 1 },
 	}
 	for want, change := range cases {
 		cfg := Default()

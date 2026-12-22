@@ -41,6 +41,10 @@ type AuditRecord struct {
 	Verdict   permissions.Verdict
 }
 
+// ErrNotAudited is wrapped by the error that stops a turn because a permission decision couldn't be
+// written to the audit log.
+var ErrNotAudited = errors.New("writing audit log")
+
 // Auditor writes permission decisions to a durable log. Audit is called after every decision and
 // before the tool runs; if it fails, the tool doesn't run.
 type Auditor interface {
@@ -352,7 +356,7 @@ func (a *Agent) runCall(ctx context.Context, call chat.ToolUse) (result chat.Too
 		rec := AuditRecord{ToolUseID: call.ID, Tool: call.Name, Input: call.Input, Accesses: accesses, Verdict: verdict}
 		if err := a.Auditor.Audit(context.WithoutCancel(ctx), rec); err != nil {
 			return errorResult(call, "the permission decision could not be written to the audit log, so the call was not run"),
-				false, errors.Join(authErr, fmt.Errorf("writing audit log: %w", err))
+				false, errors.Join(authErr, fmt.Errorf("%w: %w", ErrNotAudited, err))
 		}
 	}
 	if verdict.Warning != "" {
@@ -367,7 +371,14 @@ func (a *Agent) runCall(ctx context.Context, call chat.ToolUse) (result chat.Too
 
 	out, err := prepared.Run(tool.WithCallID(ctx, call.ID))
 	if err != nil {
-		return errorResult(call, fmt.Sprintf("tool %s execution failed: %v", call.Name, err)), false, nil
+		result := errorResult(call, fmt.Sprintf("tool %s execution failed: %v", call.Name, err))
+		// A tool that runs an agent of its own (a subagent) passes on what would stop that agent's turn:
+		// the user interrupting a permission prompt, or an audit log that can't be written. Those stop
+		// this turn too.
+		if errors.Is(err, context.Canceled) || errors.Is(err, ErrNotAudited) {
+			return result, false, err
+		}
+		return result, false, nil
 	}
 
 	return chat.ToolResult{
