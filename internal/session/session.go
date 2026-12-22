@@ -1,0 +1,383 @@
+// Package session runs one conversation with the model in one workspace: it builds the provider, the
+// tools (with the sandbox), the permission engine and the instructions from the settings, connects them
+// to the session store, and runs turns. Frontends (the terminal today) drive a Session and show its
+// events; nothing here reads from or writes to a terminal.
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/mogar/harnisch/internal/agent"
+	"github.com/mogar/harnisch/internal/chat"
+	"github.com/mogar/harnisch/internal/config"
+	"github.com/mogar/harnisch/internal/instructions"
+	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/provider/anthropic"
+	"github.com/mogar/harnisch/internal/provider/ollama"
+	"github.com/mogar/harnisch/internal/sandbox"
+	"github.com/mogar/harnisch/internal/store"
+	"github.com/mogar/harnisch/internal/tool"
+)
+
+// DefaultSystemPrompt is the system prompt before any instructions files are added.
+const DefaultSystemPrompt = `You are a coding assistant operating inside a workspace directory.
+
+Use the provided tools to inspect files before answering questions about them.
+Do not guess at file contents. If a tool returns an error, read the error and
+adjust rather than repeating the same call.
+
+Your context window is limited, so spend it carefully. Find code with grep and
+read just the lines you need with read_file's offset and limit, rather than
+whole files. An edit's result shows the changed lines, so don't re-read a file
+to check an edit.
+
+Answer concisely.`
+
+// limitsTimeout bounds the lookup of the model's limits at startup.
+const limitsTimeout = 15 * time.Second
+
+// ErrBusy is returned when a turn, compaction or reset is asked for while another is running.
+var ErrBusy = errors.New("the session is busy with another request")
+
+// Options describe the session to start.
+type Options struct {
+	Config    config.Config // validated settings
+	Workspace string        // the workspace root; tools resolve paths against it
+	// Store saves the session and keeps the audit log and saved grants. nil saves nothing. It is shared,
+	// so the caller opens and closes it (see OpenStore).
+	Store *store.Store
+	// Prompter, if set, returns what asks the user to approve tool calls in the session's workspace.
+	// Without one, only what policy allows unasked runs (reads inside the workspace).
+	Prompter func(permissions.Workspace) permissions.Prompter
+	// Events, if set, is told what happens during turns and compactions, as it happens. Text in events is
+	// as produced: the frontend escapes it for its medium.
+	Events func(agent.Event)
+	// Resume continues the stored session with this ID; Continue continues the workspace's most recent
+	// one. Both need Store.
+	Resume   string
+	Continue bool
+}
+
+// Info describes a session as it started, for the frontend to show.
+type Info struct {
+	Provider, Model string
+	Workspace       string // absolute and symlink-resolved
+	Saving          bool   // the session is saved to the store
+	Resumed         int    // messages continued from the store; 0 for a new session
+	Instructions    string // the instructions files loaded, e.g. "AGENTS.md (42 lines)"; "" for none
+	Bash            Bash
+	SavedGrants     int      // permission grants remembered for this workspace
+	Approvals       bool     // a prompter can ask the user to approve calls
+	Warnings        []string // problems that don't stop the session, worded for the user
+}
+
+// Bash describes the bash tool's state.
+type Bash struct {
+	Enabled     bool   // offered to the model
+	Network     bool   // its sandbox has network access
+	Unavailable string // why it was wanted but couldn't be offered; "" if it was, or wasn't wanted
+}
+
+// Reload reports the instructions files read again when a new conversation starts.
+type Reload struct {
+	Instructions string   // as Info.Instructions
+	Warnings     []string // problems with the files
+}
+
+// Session is one conversation in one workspace. Send, Compact and Reset run one at a time and refuse
+// with ErrBusy while another runs; the other methods wait for it to finish.
+type Session struct {
+	info     Info
+	cfg      config.Config
+	agent    *agent.Agent
+	root     *tool.Root
+	engine   *permissions.Engine
+	recorder *recorder
+	events   func(agent.Event)
+
+	mu sync.Mutex // held while the agent is in use
+}
+
+// New starts a session.
+func New(ctx context.Context, opts Options) (*Session, error) {
+	cfg := opts.Config
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if opts.Store == nil && (opts.Resume != "" || opts.Continue) {
+		return nil, errors.New("resuming a session needs the session store, which is off")
+	}
+	root, err := tool.NewRoot(opts.Workspace)
+	if err != nil {
+		return nil, fmt.Errorf("workspace root: %w", err)
+	}
+	s := &Session{
+		cfg:      cfg,
+		root:     root,
+		recorder: &recorder{store: opts.Store, root: root.Dir()},
+		events:   opts.Events,
+	}
+	s.info.Workspace = root.Dir()
+
+	llm := s.newProvider(ctx)
+	s.info.Provider, s.info.Model = llm.Name(), llm.Model()
+	// Size tool results to the context window, so one result can't crowd out the conversation.
+	root.SetResultLimit(tool.ResultLimit(llm.Capabilities().MaxInputTokens))
+
+	var resumed []chat.Message
+	if opts.Resume != "" || opts.Continue {
+		if resumed, err = s.load(ctx, opts.Store, opts.Resume); err != nil {
+			return nil, err
+		}
+	}
+
+	registry, err := s.newTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var prompter permissions.Prompter
+	if opts.Prompter != nil {
+		prompter = opts.Prompter(root)
+	}
+	s.info.Approvals = prompter != nil
+	s.engine = permissions.NewEngine(root, prompter)
+
+	s.agent = &agent.Agent{
+		Provider:       llm,
+		Tools:          registry,
+		Permissions:    s.engine,
+		MaxResultBytes: root.ResultLimit(),
+		ForgetOutputs:  root.ForgetCalls,
+		Events:         opts.Events,
+	}
+	if opts.Store != nil {
+		s.info.Saving = true
+		s.agent.Recorder = s.recorder
+		s.agent.Auditor = s.recorder
+		if err := s.engine.UseGrantStore(ctx, &grantStore{rec: s.recorder}); err != nil {
+			return nil, err
+		}
+		s.info.SavedGrants = len(s.engine.Grants())
+	}
+	if resumed != nil {
+		s.agent.Resume(resumed)
+		s.info.Resumed = len(resumed)
+	}
+	r := s.loadSystem()
+	s.info.Instructions = r.Instructions
+	s.info.Warnings = append(s.info.Warnings, r.Warnings...)
+	return s, nil
+}
+
+// newProvider builds the model provider the settings name. A failure to look up the model's limits
+// only means requests aren't checked against them, so it is a warning.
+func (s *Session) newProvider(ctx context.Context) provider.Provider {
+	switch s.cfg.Provider {
+	case "anthropic":
+		// Credentials come from the SDK's standard resolution: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
+		// or an `ant auth login` profile.
+		c := anthropic.New(s.cfg.Anthropic.Model, anthropic.Options{
+			Effort:           s.cfg.Anthropic.Effort,
+			DisableFallbacks: !s.cfg.Anthropic.Fallbacks,
+		})
+		lookupCtx, cancel := context.WithTimeout(ctx, limitsTimeout)
+		defer cancel()
+		if err := c.LoadLimits(lookupCtx); err != nil {
+			s.warn(fmt.Sprintf("the model's context window is unknown, so requests aren't checked against it: %v", err))
+		}
+		return c
+	default: // "ollama"; Validate allows nothing else
+		c := ollama.New(s.cfg.Ollama.Host, s.cfg.Ollama.Model)
+		c.NumCtx = s.cfg.Ollama.NumCtx
+		c.NumPredict = s.cfg.Ollama.NumPredict
+		return c
+	}
+}
+
+// newTools builds the tools. The bash tool only exists if the sandbox works here; commands never run
+// unsandboxed.
+func (s *Session) newTools(ctx context.Context) (*tool.Registry, error) {
+	root := s.root
+	tools := []tool.Tool{
+		tool.ReadFile{Root: root},
+		tool.ListDir{Root: root},
+		tool.FindReplaceInFile{Root: root},
+		tool.Grep{Root: root},
+		tool.CreateFile{Root: root},
+	}
+	if s.cfg.Bash.Enabled {
+		home, err := sandbox.HomeFor(root.Dir())
+		if err != nil {
+			return nil, err
+		}
+		sbx := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network}
+		if err := sbx.Check(ctx); err != nil {
+			s.info.Bash.Unavailable = err.Error()
+		} else {
+			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: func(msg string) {
+				s.emit(agent.Event{Kind: agent.EventWarning, Text: msg})
+			}})
+			s.info.Bash.Enabled = true
+			s.info.Bash.Network = s.cfg.Bash.Network
+		}
+	}
+	registry := tool.NewRegistry()
+	for _, t := range tools {
+		if err := registry.Register(t); err != nil {
+			return nil, err
+		}
+	}
+	return registry, nil
+}
+
+// load reads the stored session with the given ID, or the workspace's most recent one if id is "".
+func (s *Session) load(ctx context.Context, st *store.Store, id string) ([]chat.Message, error) {
+	if id == "" {
+		recent, err := st.List(ctx, s.root.Dir(), 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(recent) == 0 {
+			return nil, fmt.Errorf("no saved sessions for %s", s.root.Dir())
+		}
+		id = recent[0].ID
+	}
+	sess, err := st.Get(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("session %s: %w", id, err)
+	}
+	// Stored tool calls and results refer to paths in that session's workspace.
+	if sess.ProjectRoot != s.root.Dir() {
+		return nil, fmt.Errorf("session %s belongs to workspace %s; run with -root %s", id, sess.ProjectRoot, sess.ProjectRoot)
+	}
+	msgs, err := st.Messages(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.recorder.id = id
+	return msgs, nil
+}
+
+// loadSystem sets the system prompt, reading the instructions files afresh.
+func (s *Session) loadSystem() Reload {
+	if !s.cfg.Instructions.AgentsMD {
+		s.agent.System = DefaultSystemPrompt
+		return Reload{}
+	}
+	opts := instructions.Options{
+		Workspace: s.root,
+		Limit:     instructions.Limit(s.agent.Provider.Capabilities().MaxInputTokens),
+	}
+	if path, err := instructions.UserFile(); err == nil {
+		opts.UserFile = path
+	}
+	ins, warns := instructions.Load(opts)
+	s.agent.System = DefaultSystemPrompt + ins.Prompt()
+	return Reload{Instructions: ins.Summary(), Warnings: warns}
+}
+
+func (s *Session) warn(msg string) { s.info.Warnings = append(s.info.Warnings, msg) }
+
+func (s *Session) emit(e agent.Event) {
+	if s.events != nil {
+		s.events(e)
+	}
+}
+
+// Info describes the session as it started.
+func (s *Session) Info() Info { return s.info }
+
+// Send sends the user's message and runs the turn to completion, reporting its progress as events.
+// Cancelling ctx stops it; what happened so far is kept.
+func (s *Session) Send(ctx context.Context, text string) error {
+	if !s.mu.TryLock() {
+		return ErrBusy
+	}
+	defer s.mu.Unlock()
+	return s.agent.Turn(ctx, text)
+}
+
+// Compact summarizes the conversation so far to free up context, keeping the latest messages. focus,
+// if not empty, says what the summary should pay most attention to.
+func (s *Session) Compact(ctx context.Context, focus string) error {
+	if !s.mu.TryLock() {
+		return ErrBusy
+	}
+	defer s.mu.Unlock()
+	return s.agent.Compact(ctx, focus)
+}
+
+// Reset starts a new conversation in the same workspace, reading the instructions files again so edits
+// to them take effect. The previous conversation stays saved; previous is its ID ("" if it was never
+// saved).
+func (s *Session) Reset() (previous string, r Reload, err error) {
+	if !s.mu.TryLock() {
+		return "", Reload{}, ErrBusy
+	}
+	defer s.mu.Unlock()
+	s.agent.Reset()
+	s.root.ForgetSeen()
+	previous = s.recorder.id
+	s.recorder.id = "" // the next message creates a new session
+	return previous, s.loadSystem(), nil
+}
+
+// ID returns the stored session's ID, for resuming it, or "" if nothing has been saved yet.
+func (s *Session) ID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recorder.id
+}
+
+// Usage returns the tokens used since the session (or the last Reset) started.
+func (s *Session) Usage() provider.Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agent.Usage
+}
+
+// ContextUse returns how full the model's context window is.
+func (s *Session) ContextUse() agent.ContextUse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agent.ContextUse()
+}
+
+// Grants lists the permission grants in effect.
+func (s *Session) Grants() []permissions.GrantInfo { return s.engine.Grants() }
+
+// Revoke removes the grants for a tool, or all of them when tool is "", and reports how many. It waits
+// for a running turn, whose first save may create the session the revocation is logged against.
+func (s *Session) Revoke(ctx context.Context, tool string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.engine.Revoke(ctx, tool)
+}
+
+// OpenStore opens the session store the settings name, or returns nil if saving is off. The caller
+// closes it.
+func OpenStore(cfg config.Config) (*store.Store, error) {
+	path, err := cfg.DBPath()
+	if err != nil {
+		return nil, err
+	}
+	switch path {
+	case "off":
+		return nil, nil
+	case "":
+		if path, err = store.DefaultPath(); err != nil {
+			return nil, err
+		}
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("session store: %w", err)
+	}
+	return st, nil
+}

@@ -8,23 +8,15 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mogar/harnisch/internal/agent"
-	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/session"
 	"github.com/mogar/harnisch/internal/termsafe"
-	"github.com/mogar/harnisch/internal/tool"
 )
 
 // repl is what the slash commands act on.
 type repl struct {
-	agent    *agent.Agent
-	root     *tool.Root
-	recorder *sessionRecorder
-	engine   *permissions.Engine
-	sigCh    <-chan os.Signal // Ctrl-C, for commands that can be cancelled
-	out      io.Writer
-	// loadSystem, if set, returns the system prompt for a new session, reading the AGENTS.md files
-	// again so edits to them take effect, and reports what it loaded on out.
-	loadSystem func(out io.Writer) string
+	sess  *session.Session
+	sigCh <-chan os.Signal // Ctrl-C, for commands that can be cancelled
+	out   io.Writer
 }
 
 // command is a slash command. Everything about it is defined here, once: /help, usage errors and
@@ -132,13 +124,11 @@ func (r *repl) help(string) error {
 }
 
 func (r *repl) newSession(string) error {
-	r.agent.Reset()
-	if r.loadSystem != nil {
-		r.agent.System = r.loadSystem(r.out)
+	previous, reload, err := r.sess.Reset()
+	if err != nil {
+		return err
 	}
-	r.root.ForgetSeen()
-	previous := r.recorder.id
-	r.recorder.id = "" // the next message creates a new session
+	printReload(r.out, reload)
 	if previous != "" {
 		fmt.Fprintf(r.out, "started a new session; the previous one was %s\n", previous)
 	} else {
@@ -148,19 +138,19 @@ func (r *repl) newSession(string) error {
 }
 
 func (r *repl) session(string) error {
-	if r.recorder.id == "" {
+	if id := r.sess.ID(); id == "" {
 		fmt.Fprintln(r.out, "no session saved yet")
 	} else {
-		fmt.Fprintf(r.out, "session %s (resume with -resume %s)\n", r.recorder.id, r.recorder.id)
+		fmt.Fprintf(r.out, "session %s (resume with -resume %s)\n", id, id)
 	}
 	return nil
 }
 
 func (r *repl) usage(string) error {
-	u := r.agent.Usage
+	u := r.sess.Usage()
 	fmt.Fprintf(r.out, "in=%d out=%d cache_read=%d cache_write=%d\n",
 		u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
-	fmt.Fprintf(r.out, "context: %s\n", r.agent.ContextUse())
+	fmt.Fprintf(r.out, "context: %s\n", r.sess.ContextUse())
 	return nil
 }
 
@@ -182,11 +172,11 @@ func (r *repl) compact(focus string) error {
 		case <-done:
 		}
 	}()
-	return r.agent.Compact(ctx, focus) // its progress is shown through the agent's events
+	return r.sess.Compact(ctx, focus) // its progress is shown through the session's events
 }
 
 func (r *repl) grants(string) error {
-	grants := r.engine.Grants()
+	grants := r.sess.Grants()
 	if len(grants) == 0 {
 		fmt.Fprintln(r.out, "no grants; tools ask before writing")
 		return nil
@@ -208,7 +198,7 @@ func (r *repl) revoke(arg string) error {
 	if arg == "all" {
 		tool = ""
 	}
-	n, err := r.engine.Revoke(context.Background(), tool)
+	n, err := r.sess.Revoke(context.Background(), tool)
 	if err != nil {
 		return fmt.Errorf("revoked %d grant(s) for this session, but the saved ones may remain: %w", n, err)
 	}

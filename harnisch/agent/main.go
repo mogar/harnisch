@@ -26,16 +26,10 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/mogar/harnisch/internal/agent"
-	"github.com/mogar/harnisch/internal/chat"
-	"github.com/mogar/harnisch/internal/instructions"
 	"github.com/mogar/harnisch/internal/lineedit"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/provider"
-	"github.com/mogar/harnisch/internal/provider/anthropic"
-	"github.com/mogar/harnisch/internal/provider/ollama"
-	"github.com/mogar/harnisch/internal/sandbox"
-	"github.com/mogar/harnisch/internal/store"
+	"github.com/mogar/harnisch/internal/session"
 	"github.com/mogar/harnisch/internal/termsafe"
 	"github.com/mogar/harnisch/internal/tool"
 )
@@ -43,19 +37,6 @@ import (
 // shutdownGrace is how long a turn has to save its progress after SIGTERM or SIGHUP before the process
 // exits anyway (e.g. when it is stuck at a permission prompt that can't be interrupted).
 const shutdownGrace = 5 * time.Second
-
-const defaultSystemPrompt = `You are a coding assistant operating inside a workspace directory.
-
-Use the provided tools to inspect files before answering questions about them.
-Do not guess at file contents. If a tool returns an error, read the error and
-adjust rather than repeating the same call.
-
-Your context window is limited, so spend it carefully. Find code with grep and
-read just the lines you need with read_file's offset and limit, rather than
-whole files. An edit's result shows the changed lines, so don't re-read a file
-to check an edit.
-
-Answer concisely.`
 
 // handleTermination makes SIGTERM and SIGHUP end the program. begin marks the program as quitting and
 // returns the running turn's cancel function, if a turn is running. A running turn is cancelled so it
@@ -89,21 +70,43 @@ func handleTermination(begin func() context.CancelFunc) {
 	}()
 }
 
-// systemPrompt returns the default system prompt followed by the instructions in the AGENTS.md files,
-// telling the user on out which files were loaded and any problem with them.
-func systemPrompt(root *tool.Root, maxInputTokens int, out io.Writer) string {
-	opts := instructions.Options{Workspace: root, Limit: instructions.Limit(maxInputTokens)}
-	if path, err := instructions.UserFile(); err == nil {
-		opts.UserFile = path
+// printBanner tells the user what the session is running with.
+func printBanner(out io.Writer, sess *session.Session) {
+	info := sess.Info()
+	fmt.Fprintf(out, "provider: %s model: %s workspace: %s\n", info.Provider, info.Model, info.Workspace)
+	printReload(out, session.Reload{Instructions: info.Instructions, Warnings: info.Warnings})
+	fmt.Fprintln(out, "Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /help lists the commands.")
+	if !info.Approvals {
+		fmt.Fprintln(out, "stdin is not a terminal: tool calls that need approval will be denied.")
 	}
-	ins, warns := instructions.Load(opts)
-	for _, w := range warns {
+	switch {
+	case !info.Saving:
+		fmt.Fprintln(out, "session saving is off.")
+	case info.Resumed > 0:
+		fmt.Fprintf(out, "resumed session %s (%d messages). Files must be re-read before they can be edited.\n", sess.ID(), info.Resumed)
+		fmt.Fprintf(out, "context: %s\n", sess.ContextUse())
+	}
+	switch b := info.Bash; {
+	case b.Unavailable != "":
+		fmt.Fprintf(out, "bash tool disabled: %s\n", termsafe.Text(b.Unavailable))
+	case b.Enabled && b.Network:
+		fmt.Fprintln(out, "bash commands run sandboxed, WITH network access.")
+	case b.Enabled:
+		fmt.Fprintln(out, "bash commands run sandboxed, without network access.")
+	}
+	if info.SavedGrants > 0 {
+		fmt.Fprintf(out, "%d saved permission grant(s) for this workspace; /grants lists them.\n", info.SavedGrants)
+	}
+}
+
+// printReload reports the instructions files that were loaded, and any problems with them.
+func printReload(out io.Writer, r session.Reload) {
+	for _, w := range r.Warnings {
 		fmt.Fprintf(out, "[warning: %s]\n", termsafe.Text(w))
 	}
-	if len(ins.Sources) > 0 {
-		fmt.Fprintf(out, "instructions: %s\n", termsafe.Text(ins.Summary()))
+	if r.Instructions != "" {
+		fmt.Fprintf(out, "instructions: %s\n", termsafe.Text(r.Instructions))
 	}
-	return defaultSystemPrompt + ins.Prompt()
 }
 
 func main() {
@@ -142,184 +145,51 @@ func run() error {
 		return nil
 	}
 
-	var llm provider.Provider
-	switch cfg.Provider {
-	case "ollama":
-		c := ollama.New(cfg.Ollama.Host, cfg.Ollama.Model)
-		c.NumCtx = cfg.Ollama.NumCtx
-		c.NumPredict = cfg.Ollama.NumPredict
-		llm = c
-	case "anthropic":
-		// Credentials come from the SDK's standard resolution: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
-		// or an `ant auth login` profile.
-		llm = anthropic.New(cfg.Anthropic.Model, anthropic.Options{Effort: cfg.Anthropic.Effort, DisableFallbacks: !cfg.Anthropic.Fallbacks})
-	default:
-		return fmt.Errorf("unknown provider %q", cfg.Provider) // Validate rules this out
-	}
-
-	root, err := tool.NewRoot(*rootDir)
-	if err != nil {
-		return fmt.Errorf("workspace root: %w", err)
-	}
-
-	// Session store
-	var st *store.Store
-	dbPath, err := cfg.DBPath()
+	st, err := session.OpenStore(cfg)
 	if err != nil {
 		return err
 	}
-	if dbPath != "off" {
-		path := dbPath
-		if path == "" {
-			if path, err = store.DefaultPath(); err != nil {
-				return err
-			}
-		}
-		if st, err = store.Open(path); err != nil {
-			return fmt.Errorf("session store: %w", err)
-		}
+	if st != nil {
 		defer st.Close()
 	} else if *continueLast || *resumeID != "" || *listSessions || *showAudit > 0 {
 		return errors.New("-continue, -resume, -sessions and -audit need the session store, which is off (-db or sessions.db)")
 	}
 
 	ctx := context.Background()
-	if *listSessions {
-		return printSessions(ctx, st, root.Dir())
-	}
-	if *showAudit > 0 {
+	if *listSessions || *showAudit > 0 {
+		root, err := tool.NewRoot(*rootDir)
+		if err != nil {
+			return fmt.Errorf("workspace root: %w", err)
+		}
+		if *listSessions {
+			return printSessions(ctx, st, root.Dir())
+		}
 		return printAudit(ctx, st, root.Dir(), *showAudit)
 	}
 
-	if c, ok := llm.(*anthropic.Client); ok {
-		lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		if err := c.LoadLimits(lookupCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "the model's context window is unknown, so requests aren't checked against it: %v\n", termsafe.Text(err.Error()))
-		}
-		cancel()
-	}
-	// Size tool results to the context window, so one result can't crowd out the conversation.
-	root.SetResultLimit(tool.ResultLimit(llm.Capabilities().MaxInputTokens))
-
-	recorder := &sessionRecorder{store: st, root: root.Dir()}
-	var resumed []chat.Message
-	if *continueLast || *resumeID != "" {
-		id := *resumeID
-		if id == "" {
-			recent, err := st.List(ctx, root.Dir(), 1)
-			if err != nil {
-				return err
-			}
-			if len(recent) == 0 {
-				return fmt.Errorf("no saved sessions for %s", root.Dir())
-			}
-			id = recent[0].ID
-		}
-		sess, err := st.Get(ctx, id)
-		if err != nil {
-			return fmt.Errorf("session %s: %w", id, err)
-		}
-		// Stored tool calls and results refer to paths in that session's workspace.
-		if sess.ProjectRoot != root.Dir() {
-			return fmt.Errorf("session %s belongs to workspace %s; run with -root %s", id, sess.ProjectRoot, sess.ProjectRoot)
-		}
-		if resumed, err = st.Messages(ctx, id); err != nil {
-			return err
-		}
-		recorder.id = id
-	}
-
-	// Everything the agent reports is shown through the renderer, which escapes it for the terminal.
+	// Everything the session reports is shown through the renderer, which escapes it for the terminal.
 	render := newRenderer(os.Stdout)
-
-	tools := []tool.Tool{
-		tool.ReadFile{Root: root},
-		tool.ListDir{Root: root},
-		tool.FindReplaceInFile{Root: root},
-		tool.Grep{Root: root},
-		tool.CreateFile{Root: root},
-	}
-	// The bash tool only exists if the sandbox works; commands never run unsandboxed.
-	var bashNote string
-	if cfg.Bash.Enabled {
-		home, err := sandbox.HomeFor(root.Dir())
-		if err != nil {
-			return err
-		}
-		sbx := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: cfg.Bash.Network}
-		if err := sbx.Check(ctx); err != nil {
-			bashNote = fmt.Sprintf("bash tool disabled: %v", err)
-		} else {
-			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: render.warning})
-			bashNote = "bash commands run sandboxed, without network access."
-			if cfg.Bash.Network {
-				bashNote = "bash commands run sandboxed, WITH network access."
-			}
-		}
-	}
-	registry := tool.NewRegistry()
-	for _, t := range tools {
-		if err := registry.Register(t); err != nil {
-			return err
-		}
-	}
-
 	rl := lineedit.New(os.Stdin, os.Stdout, "> ")
-
-	// Approval prompts need an interactive terminal. Without one the engine has no prompter, so only
+	opts := session.Options{
+		Config:    cfg,
+		Workspace: *rootDir,
+		Store:     st,
+		Events:    render.event,
+		Resume:    *resumeID,
+		Continue:  *continueLast,
+	}
+	// Approval prompts need an interactive terminal. Without one the session has no prompter, so only
 	// reads inside the workspace are allowed.
-	var prompter permissions.Prompter
 	if rl.IsTerminal() {
-		prompter = permissions.NewTerminalPrompter(rl, os.Stdout, root)
-	}
-
-	// The system prompt, with the AGENTS.md instructions read afresh (at startup and on /new).
-	loadSystem := func(out io.Writer) string {
-		if !cfg.Instructions.AgentsMD {
-			return defaultSystemPrompt
-		}
-		return systemPrompt(root, llm.Capabilities().MaxInputTokens, out)
-	}
-
-	engine := permissions.NewEngine(root, prompter)
-	a := &agent.Agent{
-		Provider:       llm,
-		Tools:          registry,
-		Permissions:    engine,
-		MaxResultBytes: root.ResultLimit(),
-		ForgetOutputs:  root.ForgetCalls,
-		Events:         render.event,
-	}
-	if st != nil {
-		a.Recorder = recorder
-		a.Auditor = recorder
-		if err := engine.UseGrantStore(ctx, &grantStore{rec: recorder}); err != nil {
-			return err
+		opts.Prompter = func(ws permissions.Workspace) permissions.Prompter {
+			return permissions.NewTerminalPrompter(rl, os.Stdout, ws)
 		}
 	}
-	if resumed != nil {
-		a.Resume(resumed)
+	sess, err := session.New(ctx, opts)
+	if err != nil {
+		return err
 	}
-
-	fmt.Printf("provider: %s model: %s workspace: %s\n", llm.Name(), llm.Model(), root.Dir())
-	a.System = loadSystem(os.Stdout) // after the banner, so its report follows it
-	fmt.Println("Ctrl-C cancels the current turn; Ctrl-D or /quit exits; /help lists the commands.")
-	if prompter == nil {
-		fmt.Println("stdin is not a terminal: tool calls that need approval will be denied.")
-	}
-	switch {
-	case st == nil:
-		fmt.Println("session saving is off.")
-	case resumed != nil:
-		fmt.Printf("resumed session %s (%d messages). Files must be re-read before they can be edited.\n", recorder.id, len(resumed))
-		fmt.Printf("context: %s\n", a.ContextUse())
-	}
-	if bashNote != "" {
-		fmt.Println(bashNote)
-	}
-	if n := len(engine.Grants()); n > 0 {
-		fmt.Printf("%d saved permission grant(s) for this workspace; /grants lists them.\n", n)
-	}
+	printBanner(os.Stdout, sess)
 
 	// Signal handling: SIGINT cancels the turn; SIGTERM and SIGHUP end the program.
 	sigCh := make(chan os.Signal, 1)
@@ -330,7 +200,7 @@ func run() error {
 		turnMu     sync.Mutex
 		cancelTurn context.CancelFunc // set while a turn runs
 	)
-	cmds := &repl{agent: a, root: root, recorder: recorder, engine: engine, sigCh: sigCh, out: os.Stdout, loadSystem: loadSystem}
+	cmds := &repl{sess: sess, sigCh: sigCh, out: os.Stdout}
 	handleTermination(func() context.CancelFunc {
 		quitting.Store(true)
 		turnMu.Lock()
@@ -390,7 +260,7 @@ func run() error {
 			}
 		}()
 
-		err = a.Turn(turnCtx, line)
+		err = sess.Send(turnCtx, line)
 		close(done)
 		turnMu.Lock()
 		cancelTurn = nil
@@ -407,7 +277,7 @@ func run() error {
 				fmt.Fprintln(os.Stderr, "/new starts a fresh session.")
 			}
 		}
-		fmt.Printf("[context: %s]\n", a.ContextUse())
+		fmt.Printf("[context: %s]\n", sess.ContextUse())
 	}
 	return nil
 }

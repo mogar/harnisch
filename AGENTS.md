@@ -19,8 +19,13 @@ go build -o bin/agent ./harnisch/agent
 
 ## Layout
 
-- `harnisch/agent/`: the CLI. Flags and wiring are in `main.go`. Slash commands are entries in the
-  table in `commands.go`; add a command there and nowhere else.
+- `harnisch/agent/`: the terminal frontend. Flags, the startup banner and the input loop are in
+  `main.go`, the event renderer in `render.go`. Slash commands are entries in the table in
+  `commands.go`; add a command there and nowhere else. It only shows things: anything another frontend
+  would also need belongs in `internal/session`.
+- `internal/session/`: one live conversation. `session.New` builds the provider, tools, sandbox,
+  permission engine and instructions from the settings and connects them to the store; frontends call
+  its methods (`Send`, `Compact`, `Reset`, ...) and get progress as events and startup state as `Info`.
 - `internal/agent/`: the loop, context accounting, trimming and compaction. It never writes to the
   terminal: it reports what happens as `Event`s (`events.go`), with text as produced, and each frontend
   renders them. The terminal's renderer is `harnisch/agent/render.go`.
