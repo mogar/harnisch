@@ -24,6 +24,48 @@ go build -o bin/agent ./harnisch/agent
 The session store uses `mattn/go-sqlite3`, which compiles SQLite's C source via cgo, so a C compiler
 (`gcc`) is required.
 
+## Configuration
+
+Settings are read from `~/.config/harnisch/config.toml` (or `$XDG_CONFIG_HOME/harnisch/`), if it
+exists. Flags override it, but only the flags you give: with `network = true` in the file,
+`-sandbox-net=false` turns network access off for one run. To start a file, print the settings in
+effect, with a comment on each:
+
+```sh
+mkdir -p ~/.config/harnisch
+./bin/agent -show-config > ~/.config/harnisch/config.toml
+```
+
+```toml
+provider = "anthropic"
+
+[anthropic]
+effort = "medium"
+
+[bash]
+network = true
+```
+
+| Setting | Flag | Default |
+|---|---|---|
+| `provider` | `-provider` | `ollama` |
+| `ollama.model`, `anthropic.model` | `-model` (sets the chosen provider's) | `qwen3.8:27b`; the provider's default |
+| `ollama.host` | `-host` | `http://localhost:11434` |
+| `ollama.num_ctx`, `ollama.num_predict` | `-num-ctx`, `-num-predict` | `32768`, `8192` |
+| `anthropic.effort` | `-effort` | `high` |
+| `anthropic.fallbacks` | `-no-fallbacks` | `true` |
+| `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
+| `bash.enabled`, `bash.network` | `-no-bash`, `-sandbox-net` | `true`, `false` |
+| `instructions.agents_md` | `-no-agents-md` | `true` |
+
+An unknown or misspelt setting is an error, not ignored. `-config <path>` reads another file, and
+`-config off` uses only the defaults and flags.
+
+The file decides where your conversations are sent (`ollama.host`) and what the sandbox may do, so it
+must belong to you and not be writable by anyone else (the harness refuses it otherwise and says how to
+fix it). For the same reason there is no config file in the workspace: a cloned repository could
+otherwise point the harness at its own server. API keys don't go in the file; see the anthropic section.
+
 ## Commands
 
 Lines starting with `/` are commands; `/help` lists them. A line whose first word is a path, like

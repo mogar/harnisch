@@ -303,3 +303,45 @@ func TestMigratesVersion1(t *testing.T) {
 		t.Errorf("audit after upgrade: %v", err)
 	}
 }
+
+// The path goes into a SQLite URI, where ?, # and % have meanings of their own. A path holding them must
+// still open that exact file, with the connection settings in force: otherwise part of the path could
+// switch off WAL, synchronous writes or foreign keys, or open some other file.
+func TestOpenPathWithURICharacters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "odd %41 dir#1")
+	path := filepath.Join(dir, "s?_journal_mode=DELETE&_foreign_keys=off#x.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Create(ctx, "/ws"); err != nil {
+		t.Fatal(err)
+	}
+
+	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2"} {
+		var got string
+		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("PRAGMA %s = %q, want %q", pragma, got, want)
+		}
+	}
+	var file string
+	if err := s.db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	if file != path {
+		t.Errorf("the database is %q, want %q", file, path)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if name := e.Name(); !strings.HasPrefix(name, filepath.Base(path)) {
+			t.Errorf("unexpected file %q next to the database", name)
+		}
+	}
+}

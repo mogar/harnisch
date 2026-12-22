@@ -56,7 +56,13 @@ func New(model string, opts Options) *Client {
 	if model == "" {
 		model = DefaultModel
 	}
-	clientOpts := append([]option.RequestOption{option.WithMaxRetries(defaultRetries)}, opts.ClientOptions...)
+	// Tracing is off explicitly, rather than left to whatever OpenTelemetry provider or environment
+	// variables the process happens to have: spans can carry the conversation. ClientOptions come after,
+	// so a caller can still turn it on.
+	clientOpts := append([]option.RequestOption{
+		option.WithMaxRetries(defaultRetries),
+		option.WithoutOpenTelemetry(),
+	}, opts.ClientOptions...)
 	return &Client{
 		client: sdk.NewClient(clientOpts...),
 		model:  model,

@@ -28,6 +28,9 @@ go build -o bin/agent ./harnisch/agent
 - `internal/provider/`: the provider interface, with `ollama/` and `anthropic/` behind it. Only
   `provider/anthropic` may import the Anthropic SDK.
 - `internal/store/`: SQLite sessions, usage, audit log and grants.
+- `internal/config/`: the user's settings file. A new setting goes in its struct (with a `comment`
+  tag, which `-show-config` prints), in `Default`, in `Validate` if it can be wrong, and, if it has a
+  flag, in `harnisch/agent/settings.go`.
 - `internal/tuning/`: every context-window threshold. Put new ones here, documented the same way.
 
 ## Rules that keep it safe
@@ -43,6 +46,7 @@ Breaking any of these is a security bug, even if every test passes.
   commands.
 - Messages and the audit log are append-only, which the schema enforces. Record a change of state as a
   new message, as compaction does. Never edit a shipped migration; add a new one.
+- Settings come only from the user's config file and flags, never from the workspace.
 - Anything sent to the provider without asking, such as AGENTS.md, must pass the checks a read would:
   inside the workspace after resolving symlinks, and not a likely secret.
 

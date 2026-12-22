@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,9 @@ func Open(path string) (*Store, error) {
 	//   busy_timeout: a second writer waits up to 5s for the lock instead of failing immediately.
 	//   foreign_keys: enforce the REFERENCES constraints below (off by default in SQLite).
 	//   synchronous=FULL: fsync on every commit; writes are tiny, and this is also a forensic record.
-	dsn := "file:" + path + "?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_synchronous=FULL&_txlock=immediate"
+	// The path is percent-encoded, since in a URI ? starts the options, # ends them and % escapes: a
+	// path holding them would otherwise change the settings or open another file. SQLite decodes it.
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_synchronous=FULL&_txlock=immediate"
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)

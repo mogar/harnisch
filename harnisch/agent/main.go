@@ -1,10 +1,13 @@
 // Harnisch agent is a minimal LLM agent harness.
 //
+// Settings come from $XDG_CONFIG_HOME/harnisch/config.toml, if it exists; flags override it.
+//
 // example usage:
 //
 //	agent -model qwen3.8:27b -root ~/code/project
 //	agent -provider anthropic -effort high -root ~/code/project
 //	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
+//	agent -show-config > ~/.config/harnisch/config.toml   # start a config file
 package main
 
 import (
@@ -111,46 +114,47 @@ func main() {
 }
 
 func run() error {
+	settings := defineSettingFlags(flag.CommandLine)
 	var (
-		providerName = flag.String("provider", "ollama", "model provider: ollama or anthropic")
-		host         = flag.String("host", "http://localhost:11434", "Ollama server URL")
-		numCtx       = flag.Int("num-ctx", 32768, "ollama: context window in tokens (lower it if the model doesn't fit in memory; 0 uses the server default, which is small)")
-		numPredict   = flag.Int("num-predict", 8192, "ollama: most tokens in one response, thinking included; reserved out of -num-ctx (0 for no limit)")
-		model        = flag.String("model", "", "model name (default qwen3.8:27b for ollama, "+anthropic.DefaultModel+" for anthropic)")
-		effort       = flag.String("effort", "high", "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
-		noFallbacks  = flag.Bool("no-fallbacks", false, "anthropic: disable server-side refusal fallbacks")
+		configPath   = flag.String("config", "", `settings file (default $XDG_CONFIG_HOME/harnisch/config.toml); "off" uses only the defaults and flags`)
+		showConfig   = flag.Bool("show-config", false, "print the settings in effect, as a config file, and exit")
 		rootDir      = flag.String("root", ".", "workspace root; tools cannot escape it")
-		dbPath       = flag.String("db", "", `session database (default $XDG_DATA_HOME/harnisch/sessions.db); "off" disables saving`)
 		continueLast = flag.Bool("continue", false, "resume the most recent session for this workspace")
 		resumeID     = flag.String("resume", "", "resume the session with this ID")
 		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
 		showAudit    = flag.Int("audit", 0, "print the last N permission decisions for this workspace and exit")
-		noBash       = flag.Bool("no-bash", false, "don't offer the sandboxed bash tool")
-		sandboxNet   = flag.Bool("sandbox-net", false, "give sandboxed commands network access")
-		noAgentsMD   = flag.Bool("no-agents-md", false, "don't load instructions from AGENTS.md files")
 	)
 	flag.Parse()
+	if flag.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; settings are given as flags, e.g. -model", flag.Arg(0))
+	}
+
+	cfg, _, err := loadSettings(*configPath, flag.CommandLine, settings)
+	if err != nil {
+		return err
+	}
+	if *showConfig {
+		text, err := cfg.TOML()
+		if err != nil {
+			return err
+		}
+		fmt.Print(text)
+		return nil
+	}
 
 	var llm provider.Provider
-	switch *providerName {
+	switch cfg.Provider {
 	case "ollama":
-		m := *model
-		if m == "" {
-			m = "qwen3.8:27b"
-		}
-		if *numCtx > 0 && *numPredict >= *numCtx {
-			return fmt.Errorf("-num-predict (%d) must be smaller than -num-ctx (%d), to leave room for the conversation", *numPredict, *numCtx)
-		}
-		c := ollama.New(*host, m)
-		c.NumCtx = *numCtx
-		c.NumPredict = *numPredict
+		c := ollama.New(cfg.Ollama.Host, cfg.Ollama.Model)
+		c.NumCtx = cfg.Ollama.NumCtx
+		c.NumPredict = cfg.Ollama.NumPredict
 		llm = c
 	case "anthropic":
 		// Credentials come from the SDK's standard resolution: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
 		// or an `ant auth login` profile.
-		llm = anthropic.New(*model, anthropic.Options{Effort: *effort, DisableFallbacks: *noFallbacks})
+		llm = anthropic.New(cfg.Anthropic.Model, anthropic.Options{Effort: cfg.Anthropic.Effort, DisableFallbacks: !cfg.Anthropic.Fallbacks})
 	default:
-		return fmt.Errorf("unknown provider %q (want ollama or anthropic)", *providerName)
+		return fmt.Errorf("unknown provider %q", cfg.Provider) // Validate rules this out
 	}
 
 	root, err := tool.NewRoot(*rootDir)
@@ -160,8 +164,12 @@ func run() error {
 
 	// Session store
 	var st *store.Store
-	if *dbPath != "off" {
-		path := *dbPath
+	dbPath, err := cfg.DBPath()
+	if err != nil {
+		return err
+	}
+	if dbPath != "off" {
+		path := dbPath
 		if path == "" {
 			if path, err = store.DefaultPath(); err != nil {
 				return err
@@ -172,7 +180,7 @@ func run() error {
 		}
 		defer st.Close()
 	} else if *continueLast || *resumeID != "" || *listSessions || *showAudit > 0 {
-		return errors.New("-continue, -resume, -sessions and -audit need the session store (-db is off)")
+		return errors.New("-continue, -resume, -sessions and -audit need the session store, which is off (-db or sessions.db)")
 	}
 
 	ctx := context.Background()
@@ -230,20 +238,20 @@ func run() error {
 	}
 	// The bash tool only exists if the sandbox works; commands never run unsandboxed.
 	var bashNote string
-	if !*noBash {
+	if cfg.Bash.Enabled {
 		home, err := sandbox.HomeFor(root.Dir())
 		if err != nil {
 			return err
 		}
-		cfg := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: *sandboxNet}
-		if err := cfg.Check(ctx); err != nil {
+		sbx := sandbox.Config{Workspace: root.Dir(), HomeDir: home, Network: cfg.Bash.Network}
+		if err := sbx.Check(ctx); err != nil {
 			bashNote = fmt.Sprintf("bash tool disabled: %v", err)
 		} else {
-			tools = append(tools, tool.Bash{Root: root, Sandbox: cfg, Warn: func(msg string) {
+			tools = append(tools, tool.Bash{Root: root, Sandbox: sbx, Warn: func(msg string) {
 				fmt.Printf("[warning: %s]\n", termsafe.Text(msg))
 			}})
 			bashNote = "bash commands run sandboxed, without network access."
-			if *sandboxNet {
+			if cfg.Bash.Network {
 				bashNote = "bash commands run sandboxed, WITH network access."
 			}
 		}
@@ -266,7 +274,7 @@ func run() error {
 
 	// The system prompt, with the AGENTS.md instructions read afresh (at startup and on /new).
 	loadSystem := func(out io.Writer) string {
-		if *noAgentsMD {
+		if !cfg.Instructions.AgentsMD {
 			return defaultSystemPrompt
 		}
 		return systemPrompt(root, llm.Capabilities().MaxInputTokens, out)
