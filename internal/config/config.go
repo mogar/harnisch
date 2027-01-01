@@ -4,7 +4,7 @@
 // gave explicitly. A missing file just means the defaults.
 //
 // There is deliberately no per-workspace config file. A workspace may be a repository anyone could
-// have written, and settings decide where the conversation is sent (the Ollama host) and what the
+// have written, and settings decide where the conversation is sent (the server's host) and what the
 // sandbox allows (its network), so they come only from the user. For the same reason the file must
 // belong to the user and must not be writable by anyone else.
 package config
@@ -29,15 +29,16 @@ import (
 const FileName = "config.toml"
 
 // Providers are the model providers the harness supports.
-var Providers = []string{"ollama", "anthropic"}
+var Providers = []string{"ollama", "openai", "anthropic"}
 
 // Efforts are the Anthropic effort levels; "" uses the model's default.
 var Efforts = []string{"", "low", "medium", "high", "xhigh", "max"}
 
 // Config holds every setting. The comments are printed by -show-config, so they are written for users.
 type Config struct {
-	Provider     string       `toml:"provider" comment:"Model provider: \"ollama\" or \"anthropic\"."`
+	Provider     string       `toml:"provider" comment:"Model provider: \"ollama\", \"openai\" (any server with an OpenAI-compatible API, such as Loom)\nor \"anthropic\"."`
 	Ollama       Ollama       `toml:"ollama"`
+	OpenAI       OpenAI       `toml:"openai"`
 	Anthropic    Anthropic    `toml:"anthropic"`
 	Sessions     Sessions     `toml:"sessions"`
 	Bash         Bash         `toml:"bash"`
@@ -51,6 +52,16 @@ type Ollama struct {
 	// NumCtx and NumPredict are explained in the README's Ollama section.
 	NumCtx     int `toml:"num_ctx" comment:"Context window in tokens. Lower it if the model doesn't fit in memory; 0 uses the server's\ndefault, which is small."`
 	NumPredict int `toml:"num_predict" comment:"Most tokens in one response, thinking included; reserved out of num_ctx. 0 for no limit."`
+}
+
+// OpenAI configures a server with an OpenAI-compatible API. See the README's openai section.
+type OpenAI struct {
+	Host            string `toml:"host" comment:"Server URL, for a server with an OpenAI-compatible API such as Loom."`
+	Model           string `toml:"model" comment:"Model ID, as the server's /v1/models lists it. Required for this provider."`
+	MaxTokens       int    `toml:"max_tokens" comment:"Most tokens in one response, thinking included; reserved out of the context window."`
+	ContextWindow   int    `toml:"context_window" comment:"Context window in tokens; 0 uses what the server reports. Set it if the server doesn't say."`
+	ReasoningEffort string `toml:"reasoning_effort" comment:"Passed to the model, which decides the levels it accepts; empty uses its default."`
+	APIKeyEnv       string `toml:"api_key_env" comment:"Name of the environment variable holding the server's API key (not the key); empty sends none."`
 }
 
 type Anthropic struct {
@@ -90,6 +101,8 @@ func Default() Config {
 			NumCtx:     32768,
 			NumPredict: 8192,
 		},
+		// Thinking counts towards MaxTokens, so a low limit would cut off models that think at length.
+		OpenAI:       OpenAI{Host: "http://localhost:8080", MaxTokens: 16384},
 		Anthropic:    Anthropic{Effort: "high", Fallbacks: true},
 		Bash:         Bash{Enabled: true},
 		Instructions: Instructions{AgentsMD: true},
@@ -182,7 +195,7 @@ func (c *Config) Validate() error {
 	if !slices.Contains(Providers, c.Provider) {
 		bad("provider %q is not one of %s", c.Provider, strings.Join(Providers, ", "))
 	}
-	if u, err := url.Parse(c.Ollama.Host); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if !isHTTPURL(c.Ollama.Host) {
 		bad("ollama.host %q is not an http or https URL", c.Ollama.Host)
 	}
 	if c.Ollama.NumCtx < 0 || c.Ollama.NumPredict < 0 {
@@ -190,6 +203,22 @@ func (c *Config) Validate() error {
 	} else if c.Ollama.NumCtx > 0 && c.Ollama.NumPredict >= c.Ollama.NumCtx {
 		bad("ollama.num_predict (%d) must be smaller than ollama.num_ctx (%d), to leave room for the conversation",
 			c.Ollama.NumPredict, c.Ollama.NumCtx)
+	}
+	if !isHTTPURL(c.OpenAI.Host) {
+		bad("openai.host %q is not an http or https URL", c.OpenAI.Host)
+	}
+	if c.Provider == "openai" && c.OpenAI.Model == "" {
+		bad("openai.model must be set (or give -model): the server's /v1/models lists what it has")
+	}
+	if c.OpenAI.MaxTokens < 1 {
+		bad("openai.max_tokens (%d) must be at least 1", c.OpenAI.MaxTokens)
+	}
+	if c.OpenAI.ContextWindow < 0 {
+		bad("openai.context_window can't be negative")
+	}
+	if v := c.OpenAI.APIKeyEnv; v != "" && !envName.MatchString(v) {
+		// Don't repeat the value: it may be the key itself.
+		bad("openai.api_key_env must be the name of an environment variable, not the key")
 	}
 	if !slices.Contains(Efforts, c.Anthropic.Effort) {
 		bad("anthropic.effort %q is not one of %s (or empty)", c.Anthropic.Effort, strings.Join(Efforts[1:], ", "))
@@ -203,20 +232,45 @@ func (c *Config) Validate() error {
 	return errors.Join(errs...)
 }
 
+// envName matches the name of an environment variable.
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func isHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
 // Model returns the model setting of the chosen provider.
 func (c *Config) Model() string {
-	if c.Provider == "anthropic" {
+	switch c.Provider {
+	case "anthropic":
 		return c.Anthropic.Model
+	case "openai":
+		return c.OpenAI.Model
+	default:
+		return c.Ollama.Model
 	}
-	return c.Ollama.Model
 }
 
 // SetModel sets the model of the chosen provider.
 func (c *Config) SetModel(m string) {
-	if c.Provider == "anthropic" {
+	switch c.Provider {
+	case "anthropic":
 		c.Anthropic.Model = m
-	} else {
+	case "openai":
+		c.OpenAI.Model = m
+	default:
 		c.Ollama.Model = m
+	}
+}
+
+// SetHost sets the server URL of the chosen provider. Anthropic has none, so there it sets Ollama's, which
+// has no effect.
+func (c *Config) SetHost(h string) {
+	if c.Provider == "openai" {
+		c.OpenAI.Host = h
+	} else {
+		c.Ollama.Host = h
 	}
 }
 

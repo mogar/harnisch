@@ -22,9 +22,9 @@ type settingFlags struct {
 func defineSettingFlags(fs *flag.FlagSet) *settingFlags {
 	d := config.Default()
 	f := &settingFlags{}
-	fs.StringVar(&f.provider, "provider", d.Provider, "model provider: ollama or anthropic")
-	fs.StringVar(&f.model, "model", "", fmt.Sprintf("model name (default %s for ollama, the provider's default for anthropic)", d.Ollama.Model))
-	fs.StringVar(&f.host, "host", d.Ollama.Host, "ollama: server URL")
+	fs.StringVar(&f.provider, "provider", d.Provider, "model provider: ollama, openai (any OpenAI-compatible server, such as Loom) or anthropic")
+	fs.StringVar(&f.model, "model", "", fmt.Sprintf("model name (default %s for ollama, the provider's default for anthropic; openai needs one)", d.Ollama.Model))
+	fs.StringVar(&f.host, "host", "", fmt.Sprintf("ollama, openai: server URL (default %s for ollama, %s for openai)", d.Ollama.Host, d.OpenAI.Host))
 	fs.IntVar(&f.numCtx, "num-ctx", d.Ollama.NumCtx, "ollama: context window in tokens (lower it if the model doesn't fit in memory; 0 uses the server default, which is small)")
 	fs.IntVar(&f.numPredict, "num-predict", d.Ollama.NumPredict, "ollama: most tokens in one response, thinking included; reserved out of -num-ctx (0 for no limit)")
 	fs.StringVar(&f.effort, "effort", d.Anthropic.Effort, "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
@@ -38,15 +38,15 @@ func defineSettingFlags(fs *flag.FlagSet) *settingFlags {
 
 // apply sets the settings of the flags given on fs's command line in c.
 func (f *settingFlags) apply(fs *flag.FlagSet, c *config.Config) {
-	modelSet := false
+	modelSet, hostSet := false, false // applied below, once the provider is known
 	fs.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "provider":
 			c.Provider = f.provider
 		case "model":
-			modelSet = true // applied below, once the provider is known
+			modelSet = true
 		case "host":
-			c.Ollama.Host = f.host
+			hostSet = true
 		case "num-ctx":
 			c.Ollama.NumCtx = f.numCtx
 		case "num-predict":
@@ -67,6 +67,9 @@ func (f *settingFlags) apply(fs *flag.FlagSet, c *config.Config) {
 	})
 	if modelSet {
 		c.SetModel(f.model)
+	}
+	if hostSet {
+		c.SetHost(f.host)
 	}
 }
 

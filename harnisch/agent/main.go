@@ -6,6 +6,7 @@
 //
 //	agent -model qwen3.8:27b -root ~/code/project
 //	agent -provider anthropic -effort high -root ~/code/project
+//	agent -provider openai -host http://localhost:8080 -model my-model -root ~/code/project   # e.g. Loom
 //	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
 //	agent -show-config > ~/.config/harnisch/config.toml   # start a config file
 package main

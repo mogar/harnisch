@@ -83,6 +83,19 @@ func TestModelFlagFollowsProvider(t *testing.T) {
 	}
 }
 
+// -host, like -model, goes to the provider in use.
+func TestHostFlagFollowsProvider(t *testing.T) {
+	d := config.Default()
+	cfg, err := settingsFor(t, "", "-host", "http://box:1", "-model", "m", "-provider", "openai")
+	if err != nil || cfg.OpenAI.Host != "http://box:1" || cfg.OpenAI.Model != "m" || cfg.Ollama != d.Ollama {
+		t.Errorf("cfg = %+v, err = %v", cfg, err)
+	}
+	cfg, err = settingsFor(t, "", "-host", "http://box:1")
+	if err != nil || cfg.Ollama.Host != "http://box:1" || cfg.OpenAI != d.OpenAI {
+		t.Errorf("cfg = %+v, err = %v", cfg, err)
+	}
+}
+
 func TestInvalidSettingsAreReported(t *testing.T) {
 	_, err := settingsFor(t, "[ollama]\nnum_ctx = 4096\n", "-num-predict", "8192")
 	if err == nil || !strings.Contains(err.Error(), "num_predict") {

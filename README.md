@@ -49,9 +49,11 @@ network = true
 | Setting | Flag | Default |
 |---|---|---|
 | `provider` | `-provider` | `ollama` |
-| `ollama.model`, `anthropic.model` | `-model` (sets the chosen provider's) | `qwen3.8:27b`; the provider's default |
-| `ollama.host` | `-host` | `http://localhost:11434` |
+| `ollama.model`, `openai.model`, `anthropic.model` | `-model` (sets the chosen provider's) | `qwen3.8:27b`; none, must be set; the provider's default |
+| `ollama.host`, `openai.host` | `-host` (sets the chosen provider's) | `http://localhost:11434`; `http://localhost:8080` |
 | `ollama.num_ctx`, `ollama.num_predict` | `-num-ctx`, `-num-predict` | `32768`, `8192` |
+| `openai.max_tokens`, `openai.context_window` | | `16384`, `0` (what the server reports) |
+| `openai.reasoning_effort`, `openai.api_key_env` | | empty |
 | `anthropic.effort` | `-effort` | `high` |
 | `anthropic.fallbacks` | `-no-fallbacks` | `true` |
 | `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
@@ -62,10 +64,11 @@ network = true
 An unknown or misspelt setting is an error, not ignored. `-config <path>` reads another file, and
 `-config off` uses only the defaults and flags.
 
-The file decides where your conversations are sent (`ollama.host`) and what the sandbox may do, so it
-must belong to you and not be writable by anyone else (the harness refuses it otherwise and says how to
-fix it). For the same reason there is no config file in the workspace: a cloned repository could
-otherwise point the harness at its own server. API keys don't go in the file; see the anthropic section.
+The file decides where your conversations are sent (`ollama.host`, `openai.host`) and what the sandbox
+may do, so it must belong to you and not be writable by anyone else (the harness refuses it otherwise
+and says how to fix it). For the same reason there is no config file in the workspace: a cloned repository could
+otherwise point the harness at its own server. API keys don't go in the file; see the openai and
+anthropic sections.
 
 ## Commands
 
@@ -240,6 +243,43 @@ window: with the defaults a request may hold about 24.6k tokens. A response that
 the turn ("hit the output token limit"); if that happens often with a thinking model, raise it, at
 the cost of room for the conversation.
 
+### openai
+
+For models you serve yourself behind an OpenAI-compatible API, such as [Loom](https://loom-fun.dev/). It
+uses streaming chat completions (`/v1/chat/completions`) and the model list (`/v1/models`); OpenAI's own
+service isn't a target. It has been written against Loom's API; other servers may differ in details.
+
+With Loom, listen only on the loopback address, since Loom has no authentication:
+
+```sh
+loom-serve --model=<package> --device=amdgpu --listen=127.0.0.1:8080
+```
+
+In Loom 0.3.0 that address also serves the management API, which commands run with `-sandbox-net` can
+reach, through a tunnel too. Later versions can limit a listener to inference with
+`--listen=infer@127.0.0.1:8080`; 0.3.0 rejects that as an invalid address.
+
+Then give the harness the model's ID, as the server lists it:
+
+```sh
+curl -s http://localhost:8080/v1/models | jq -r '.data[].id'
+./bin/agent -provider openai -model <id> -root ~/some/project
+```
+
+If the server is another machine, connect through an SSH tunnel (see
+[Serving Local Models](#serving-local-models)). The harness warns at startup if the connection would cross
+the network unencrypted, and it never follows a redirect to another address.
+
+- The model and its server must support tool calls. Loom leaves them to the model package, so check the
+  model's card.
+- The context window and output limit are read from the model list at startup. For a server that doesn't
+  report them, set `context_window`; otherwise requests aren't checked against the window.
+- `max_tokens` (default 16384) caps each response, thinking included, and is reserved out of the window.
+  It is lowered, with a warning, to what the server allows and to at most half the window.
+- `reasoning_effort` is passed on as it is; the model decides which levels it accepts.
+- No API key is sent unless `api_key_env` names the environment variable that holds it. `OPENAI_API_KEY`
+  isn't used on its own, so a key for OpenAI's service can't reach another server by accident.
+
 ### anthropic
 
 Uses the official Go SDK (`internal/provider/anthropic`; nothing outside that package imports it).
@@ -258,6 +298,18 @@ Credentials are resolved by the SDK: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_T
 - Server-side refusal fallbacks are on by default (`-no-fallbacks` to disable).
 - At startup the model's context window and output limit are looked up with the Models API. If the
   lookup fails, requests aren't checked against the window.
+
+## Serving Local Models
+
+When using a provider such as llama.cpp or loom on a networked machine, the packets between the computer running the Harnisch agent and the LLM may be exposed. This can be easily prevented by ensuring that the LLM server is only on a loopback address. The agent-machine can then be connected to it via an SSH tunnel.
+
+On the server, set up local loopback with something like `--listen=infer@127.0.0.1:8080`.
+
+On the agent machine, set up the SSh tunnel:
+
+```bash
+ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 <server>
+```
 
 ## Context window
 
@@ -279,7 +331,7 @@ To make the window last:
   end of long output.
 - An edit returns only the changed lines with 5 lines on each side, and `create_file` returns just
   the line count. The lines an edit shows count as read, so the model can go on editing them.
-- For Ollama, thinking from earlier turns isn't sent back; only the current turn's is. The stored
+- For Ollama and OpenAI-compatible servers, thinking from earlier turns isn't sent back; only the current turn's is. The stored
   session keeps all of it. (Anthropic keeps it, since removing it would break the prompt cache.)
 - The system prompt asks the model to use `grep` and partial reads rather than reading whole files.
 - When a request would fill 70% of the window, the output of older tool calls is replaced with a

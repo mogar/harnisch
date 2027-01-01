@@ -110,7 +110,12 @@ func TestDirectoryIsRefused(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	cases := map[string]func(*Config){
-		"provider":           func(c *Config) { c.Provider = "openai" },
+		"provider":           func(c *Config) { c.Provider = "bogus" },
+		"openai.host":        func(c *Config) { c.OpenAI.Host = "box:8080" },
+		"openai.model":       func(c *Config) { c.Provider = "openai" },
+		"openai.max_tokens":  func(c *Config) { c.OpenAI.MaxTokens = 0 },
+		"context_window":     func(c *Config) { c.OpenAI.ContextWindow = -1 },
+		"api_key_env":        func(c *Config) { c.OpenAI.APIKeyEnv = "sk-secret" },
 		"ollama.host":        func(c *Config) { c.Ollama.Host = "localhost:11434" },
 		"ollama.num_predict": func(c *Config) { c.Ollama.NumPredict = c.Ollama.NumCtx },
 		"can't be negative":  func(c *Config) { c.Ollama.NumCtx = -1 },
@@ -122,7 +127,7 @@ func TestValidate(t *testing.T) {
 	for want, change := range cases {
 		cfg := Default()
 		change(&cfg)
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), want) {
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "sk-secret") {
 			t.Errorf("%s: err = %v", want, err)
 		}
 	}
@@ -145,6 +150,14 @@ func TestModelFollowsProvider(t *testing.T) {
 	cfg.SetModel("claude-sonnet-5-5")
 	if cfg.Anthropic.Model != "claude-sonnet-5-5" || cfg.Ollama.Model != "small" {
 		t.Errorf("anthropic: %+v", cfg)
+	}
+	cfg.Provider = "openai"
+	cfg.SetModel("local")
+	cfg.SetHost("http://box:1")
+	if cfg.Model() != "local" || cfg.OpenAI.Host != "http://box:1" || cfg.Ollama != (Ollama{
+		Host: Default().Ollama.Host, Model: "small", NumCtx: Default().Ollama.NumCtx, NumPredict: Default().Ollama.NumPredict,
+	}) {
+		t.Errorf("openai: %+v", cfg)
 	}
 }
 

@@ -8,6 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/mogar/harnisch/internal/provider"
 	"github.com/mogar/harnisch/internal/provider/anthropic"
 	"github.com/mogar/harnisch/internal/provider/ollama"
+	"github.com/mogar/harnisch/internal/provider/openai"
 	"github.com/mogar/harnisch/internal/sandbox"
 	"github.com/mogar/harnisch/internal/store"
 	"github.com/mogar/harnisch/internal/tool"
@@ -202,12 +207,53 @@ func (s *Session) newProvider(ctx context.Context) provider.Provider {
 			s.warn(fmt.Sprintf("the model's context window is unknown, so requests aren't checked against it: %v", err))
 		}
 		return c
+	case "openai":
+		set := s.cfg.OpenAI
+		opts := openai.Options{
+			MaxTokens:       set.MaxTokens,
+			ContextWindow:   set.ContextWindow,
+			ReasoningEffort: set.ReasoningEffort,
+		}
+		if set.APIKeyEnv != "" {
+			if opts.APIKey = os.Getenv(set.APIKeyEnv); opts.APIKey == "" {
+				s.warn(fmt.Sprintf("openai.api_key_env names %s, which isn't set, so no API key is sent", set.APIKeyEnv))
+			}
+		}
+		if exposed(set.Host) {
+			s.warn(fmt.Sprintf("the connection to %s isn't encrypted: others on the network may be able to read the conversation, "+
+				"file contents included. An SSH tunnel or https prevents that", set.Host))
+		}
+		c := openai.New(set.Host, set.Model, opts)
+		lookupCtx, cancel := context.WithTimeout(ctx, limitsTimeout)
+		defer cancel()
+		warnings, err := c.LoadLimits(lookupCtx)
+		for _, w := range warnings {
+			s.warn(w)
+		}
+		if err != nil {
+			s.warn(fmt.Sprintf("couldn't look up the model's limits: %v", err))
+		}
+		if c.Capabilities().MaxInputTokens == 0 {
+			s.warn("the model's context window is unknown, so requests aren't checked against it; set openai.context_window")
+		}
+		return c
 	default: // "ollama"; Validate allows nothing else
 		c := ollama.New(s.cfg.Ollama.Host, s.cfg.Ollama.Model)
 		c.NumCtx = s.cfg.Ollama.NumCtx
 		c.NumPredict = s.cfg.Ollama.NumPredict
 		return c
 	}
+}
+
+// exposed reports whether requests to host cross a network unencrypted.
+func exposed(host string) bool {
+	u, err := url.Parse(host)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	name := u.Hostname()
+	ip := net.ParseIP(name)
+	return !strings.EqualFold(name, "localhost") && (ip == nil || !ip.IsLoopback())
 }
 
 // newTools builds the main agent's tools. The bash tool only exists if the sandbox works here; commands

@@ -34,8 +34,9 @@ go build -o bin/agent ./harnisch/agent
 - `internal/tool/`: tools. `fs.go` holds the file tools and `Root`, which tracks what the model has read.
 - `internal/permissions/`: the policy engine, plus protected and secret paths (`sensitive.go`).
 - `internal/sandbox/`: the bubblewrap command line.
-- `internal/provider/`: the provider interface, with `ollama/` and `anthropic/` behind it. Only
-  `provider/anthropic` may import the Anthropic SDK.
+- `internal/provider/`: the provider interface, with `ollama/`, `openai/` (any server with an
+  OpenAI-compatible API, such as Loom) and `anthropic/` behind it. Only `provider/anthropic` may import
+  the Anthropic SDK.
 - `internal/store/`: SQLite sessions, usage, audit log and grants.
 - `internal/config/`: the user's settings file. A new setting goes in its struct (with a `comment`
   tag, which `-show-config` prints), in `Default`, in `Validate` if it can be wrong, and, if it has a
