@@ -8,6 +8,7 @@
 //	agent -provider anthropic -effort high -root ~/code/project
 //	agent -provider openai -host http://localhost:8080 -model my-model -root ~/code/project   # e.g. Loom
 //	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
+//	agent -auto-approve-bash -root ~/code/project   # run sandboxed commands without asking
 //	agent -show-config > ~/.config/harnisch/config.toml   # start a config file
 package main
 
@@ -92,6 +93,8 @@ func printBanner(out io.Writer, sess *session.Session) {
 		fmt.Fprintf(out, "bash tool disabled: %s\n", termsafe.Text(b.Unavailable))
 	case b.Enabled && b.Network:
 		fmt.Fprintln(out, "bash commands run sandboxed, WITH network access.")
+	case b.Enabled && b.AutoApprove:
+		fmt.Fprintln(out, "bash commands run sandboxed WITHOUT ASKING, without network access. They can change or delete files in the workspace.")
 	case b.Enabled:
 		fmt.Fprintln(out, "bash commands run sandboxed, without network access.")
 	}

@@ -15,6 +15,8 @@ import (
 //	write inside the workspace  → allow with a session or saved grant for the tool, otherwise ask (once,
 //	                              session, or remember for this workspace when a GrantStore is set);
 //	                              protected paths (see ProtectedReason) are never covered by a grant
+//	command in the workspace    → allow if the tool has AutoApproveExec and the call does nothing else,
+//	                              such as use the network; otherwise ask (once only)
 //	anything else               → ask (once only); this covers secret reads, protected writes, paths
 //	                              outside the workspace, missing or relative paths, exec, network, and
 //	                              unknown ops
@@ -82,6 +84,7 @@ const (
 	BasisPolicy       Basis = "policy"        // every access is a read inside the workspace
 	BasisSessionGrant Basis = "session_grant" // covered by a grant made earlier this session
 	BasisSavedGrant   Basis = "saved_grant"   // covered by a grant saved in an earlier session
+	BasisAutoApprove  Basis = "auto_approve"  // a command the user's settings allow without asking
 	BasisUserOnce     Basis = "user_once"
 	BasisUserSession  Basis = "user_session"
 	BasisUserRemember Basis = "user_remember"
@@ -132,8 +135,9 @@ type Engine struct {
 
 	store GrantStore // nil offers no remember option
 
-	mu     sync.Mutex
-	grants map[Grant]bool // value: saved in the store
+	mu       sync.Mutex
+	grants   map[Grant]bool  // value: saved in the store
+	autoExec map[string]bool // tools whose commands run without asking; see AutoApproveExec
 }
 
 func NewEngine(ws Workspace, p Prompter) *Engine {
@@ -141,6 +145,7 @@ func NewEngine(ws Workspace, p Prompter) *Engine {
 		workspace: ws,
 		prompter:  p,
 		grants:    make(map[Grant]bool),
+		autoExec:  make(map[string]bool),
 	}
 }
 
@@ -157,6 +162,25 @@ func (e *Engine) UseGrantStore(ctx context.Context, gs GrantStore) error {
 		e.grants[g] = true
 	}
 	return nil
+}
+
+// AutoApproveExec lets tool run commands in the workspace without asking. Nothing here checks what a
+// command does, so the caller must make sure the tool confines them: a sandbox with no network and
+// no sight of secrets. It is a setting rather than a grant: it isn't saved, listed or revoked as one.
+func (e *Engine) AutoApproveExec(tool string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.autoExec[tool] = true
+}
+
+// StopAutoApproveExec undoes AutoApproveExec, so tool's commands are asked about again. It reports
+// whether they weren't already.
+func (e *Engine) StopAutoApproveExec(tool string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	was := e.autoExec[tool]
+	delete(e.autoExec, tool)
+	return was
 }
 
 // Grants lists the grants in effect, sorted by tool.
@@ -278,6 +302,9 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.autoExec[tool] && onlyExecInside(e.workspace, accesses) {
+		return nil, false, BasisAutoApprove
+	}
 	sessionable = true
 	basis = BasisPolicy
 	for _, a := range accesses {
@@ -302,6 +329,17 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 		pending = append(pending, a)
 	}
 	return pending, sessionable, basis
+}
+
+// onlyExecInside reports whether all a call does is run commands inside the workspace. A call that does
+// more is asked about as a whole, so that the prompt shows the command and not just the rest.
+func onlyExecInside(ws Workspace, accesses []Access) bool {
+	for _, a := range accesses {
+		if _, inside := relTo(ws, a.Path); a.Op != OpExec || !inside {
+			return false
+		}
+	}
+	return len(accesses) > 0
 }
 
 // grantsFor returns the distinct grants that cover accesses.

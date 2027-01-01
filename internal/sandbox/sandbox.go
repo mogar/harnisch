@@ -6,6 +6,7 @@
 //	/etc                  read-only, and only the files common programs need (etcPaths)
 //	the workspace         read-write, at its real path
 //	  protected paths     read-only (.git, .vscode, .envrc, ...; see Protected)
+//	  likely secrets      hidden, if Config.HideSecrets is set (.env, private keys, .ssh, ...)
 //	/home/sandbox         read-write, persistent per workspace (HOME; build caches live here)
 //	/tmp                  an empty tmpfs, discarded after each command
 //	/proc, /dev           private instances
@@ -50,6 +51,9 @@ type Config struct {
 	HomeDir   string // host directory mounted at Home; created if missing
 	Network   bool   // share the host's network
 	Bwrap     string // path to bwrap; empty looks it up in PATH
+	// HideSecrets makes files likely to hold credentials (permissions.IsSecret) unreadable. What a command
+	// prints is sent to the model provider, so this must be set if the user doesn't see each command first.
+	HideSecrets bool
 }
 
 // HomeFor returns the default persistent home for a workspace's sandbox:
@@ -79,9 +83,10 @@ var etcPaths = []string{
 }
 
 // Args returns the bwrap arguments that run script with bash in dir, which must be inside the
-// workspace, with the paths in prot read-only. Mount order matters: later mounts go on top of earlier ones, so the workspace is bound
-// after /tmp and /home in case it lies under them, and its protected paths after it.
-func (c Config) Args(prot Protected, dir, script string) []string {
+// workspace, with the paths in prot read-only and those in hidden covered up. Mount order matters: later
+// mounts go on top of earlier ones, so the workspace is bound after /tmp and /home in case it lies under
+// them, its protected paths after it, and the hidden paths last, since a protected directory can hold one.
+func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []string {
 	args := []string{
 		"--unshare-all", // user, pid, ipc, uts, cgroup and network namespaces
 		"--die-with-parent",
@@ -115,6 +120,15 @@ func (c Config) Args(prot Protected, dir, script string) []string {
 	for _, p := range prot.Mounts() {
 		args = append(args, "--ro-bind", p, p)
 	}
+	for _, h := range hidden {
+		if h.Dir {
+			args = append(args, "--tmpfs", h.Path, "--remount-ro", h.Path)
+		} else {
+			// bwrap mounts without device access, so opening this fails with "Permission denied", which
+			// is clearer to the command than an empty file.
+			args = append(args, "--ro-bind", "/dev/null", h.Path)
+		}
+	}
 	args = append(args,
 		"--chdir", dir,
 		"--setenv", "PATH", path,
@@ -142,7 +156,14 @@ func (c Config) Command(ctx context.Context, prot Protected, dir, script string)
 	if err := os.MkdirAll(c.HomeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating sandbox home: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, bwrap, c.Args(prot, dir, script)...)
+	var hidden []Hidden
+	if c.HideSecrets {
+		var err error
+		if hidden, err = c.secrets(); err != nil {
+			return nil, err
+		}
+	}
+	cmd := exec.CommandContext(ctx, bwrap, c.Args(prot, hidden, dir, script)...)
 	// Own process group, so a Ctrl-C at the terminal reaches the harness (which cancels ctx) rather than
 	// the command directly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

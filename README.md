@@ -1,5 +1,7 @@
 # Harnisch - A safe LLM harness
 
+> Harnisch - It's not a harness for a draft animal, it's armor for a knight.
+
 ## ToDo
 
 * multi-line support in input
@@ -58,6 +60,7 @@ network = true
 | `anthropic.fallbacks` | `-no-fallbacks` | `true` |
 | `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
 | `bash.enabled`, `bash.network` | `-no-bash`, `-sandbox-net` | `true`, `false` |
+| `bash.auto_approve` | `-auto-approve-bash` | `false` |
 | `instructions.agents_md` | `-no-agents-md` | `true` |
 | `subagents.enabled`, `subagents.max_turns` | | `true`, `30` |
 
@@ -153,7 +156,8 @@ A subagent stops after `subagents.max_turns` responses, and the model is told wh
 Reads inside the workspace are allowed automatically. Writes inside the workspace ask first:
 `y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
 future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
-(outside the workspace, exec, network) can only be allowed once.
+(outside the workspace, exec, network) can only be allowed once. The one exception is sandboxed
+commands, if you turn on [auto-approval](#running-commands-without-asking).
 
 Some paths inside the workspace are also asked about every time, whatever grants are in effect:
 
@@ -181,8 +185,8 @@ entry for the affected tool (or `all tools`).
 ## Bash tool and sandbox
 
 The `bash` tool runs commands inside a [bubblewrap](https://github.com/containers/bubblewrap)
-sandbox (`apt install bubblewrap`). Every command asks for approval and shows the exact command;
-there is no session or saved grant for commands. In the sandbox:
+sandbox (`apt install bubblewrap`). Every command asks for approval and shows the exact command,
+unless you turn on auto-approval (below); there is no session or saved grant for commands. In the sandbox:
 
 * only the workspace is writable; `/usr`, `/opt` and the parts of `/etc` that common programs need
   (`etcPaths` in [internal/sandbox/sandbox.go](internal/sandbox/sandbox.go); add to it if a tool misses
@@ -213,6 +217,28 @@ until it times out.
 Not covered inside the sandbox: ordinary project files that you or your tools run (`Makefile`,
 `package.json` scripts, ...) stay writable by commands, and protected paths inside `node_modules/` are
 neither read-only nor reported.
+
+### Running commands without asking
+
+`-auto-approve-bash`, or `auto_approve = true` under `[bash]`, runs commands without a prompt and relies
+on the sandbox instead. It is off by default. While it is on:
+
+* files listed as likely secrets under Permissions can't be read or changed by commands: opening one
+  fails with "Permission denied", and directories such as `.ssh/` look empty. So do directories the
+  harness can't read. Tests that load a `*.pem` or `*.key` from the workspace will fail
+* it has no effect with `-sandbox-net`: commands with network access are always asked about
+* if a command creates a protected path, such as a nested `.git/`, commands are asked about again until
+  you restart the harness
+* every command is still written to the audit log in full, with the basis `auto_approve`. The terminal
+  shortens long ones; `-audit` shows all of it
+
+What you accept by turning it on:
+
+* commands can change or delete any ordinary file in the workspace, including uncommitted work, so the
+  prompts for the file editing tools no longer protect those files. Commit first, or use a separate clone
+* they can change files you run later outside the sandbox, such as a `Makefile`. Review the diff first
+* secrets are recognised by name only. One in an ordinary file, in git history or in `.git/config` (such
+  as a token in a remote's URL) can still be read, and what a command prints goes to the model provider
 
 ## Models Providers Supported
 

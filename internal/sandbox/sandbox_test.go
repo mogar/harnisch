@@ -112,7 +112,7 @@ func TestCreatedSince(t *testing.T) {
 
 func TestArgs(t *testing.T) {
 	c := workspace(t, map[string]string{".git/HEAD": "", "a/.envrc": ""})
-	args := c.Args(c.Scan(), c.Workspace+"/a", "echo hi")
+	args := c.Args(c.Scan(), nil, c.Workspace+"/a", "echo hi")
 
 	// index finds a run of arguments.
 	index := func(want ...string) int {
@@ -153,7 +153,7 @@ func TestArgs(t *testing.T) {
 		t.Error("network shared by default")
 	}
 	c.Network = true
-	if args = c.Args(Protected{}, c.Workspace, "true"); index("--share-net") < 0 {
+	if args = c.Args(Protected{}, nil, c.Workspace, "true"); index("--share-net") < 0 {
 		t.Error("network not shared")
 	}
 }

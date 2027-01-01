@@ -53,6 +53,8 @@ Breaking any of these is a security bug, even if every test passes.
 - The permission decision is written to the audit log before the tool runs; if the write fails, the
   tool doesn't run.
 - Commands never run outside the sandbox. If bubblewrap doesn't work, the bash tool is disabled.
+- Commands skip the prompt only if the user turned on `bash.auto_approve`, and then only in a sandbox
+  with no network and `HideSecrets` set.
 - Text from the model, files or tools passes through `termsafe` before it reaches the terminal:
   `Text` for prose, `Strict` for anything the user must judge exactly, such as tool names, paths and
   commands.

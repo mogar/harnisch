@@ -21,12 +21,17 @@ const (
 	maxBashTimeout     = 10 * time.Minute
 )
 
-// Bash runs a shell command in the sandbox. Every call asks for approval: what a command does can't be
-// known in advance, so no grant can cover it.
+// Bash runs a shell command in the sandbox. What a command does can't be known in advance, so no grant
+// can cover it: every call asks for approval, unless the user's settings leave it to the sandbox alone
+// (permissions.Engine.AutoApproveExec).
 type Bash struct {
 	Root    *Root
 	Sandbox sandbox.Config
-	// Warn, if set, shows the user a message. Results go only to the model.
+	// AutoApprove says that commands normally run without asking, for the description given to the model.
+	// The permission engine decides.
+	AutoApprove bool
+	// Warn, if set, is called when a command has created protected paths, with a message for the user.
+	// Results go only to the model.
 	Warn func(msg string)
 }
 
@@ -37,9 +42,17 @@ func (b Bash) Description() string {
 	if b.Sandbox.Network {
 		net = "Network access is available."
 	}
-	return `Run a shell command with bash -c, after the user approves it. Returns the combined stdout and stderr and the exit code.
+	approval := ", after the user approves it"
+	if b.AutoApprove {
+		approval = ". It normally runs without asking the user, so take care not to delete or overwrite work that isn't yours"
+	}
+	secrets := ""
+	if b.Sandbox.HideSecrets {
+		secrets = " Files likely to hold credentials (.env, private keys, .ssh and the like) can't be read: opening one fails with \"Permission denied\", and such directories look empty. If you need one, ask the user."
+	}
+	return `Run a shell command with bash -c` + approval + `. Returns the combined stdout and stderr and the exit code.
 
-The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /opt, and the parts of /etc that common programs need). Existing .git, .vscode, .idea, .devcontainer, .envrc and .gitmodules are read-only at any depth, so git commands that only read work but commit, add, checkout and the like fail. ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist (and so does any config written there). /tmp is emptied after every command.
+The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /opt, and the parts of /etc that common programs need). Existing .git, .vscode, .idea, .devcontainer, .envrc and .gitmodules are read-only at any depth, so git commands that only read work but commit, add, checkout and the like fail.` + secrets + ` ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist (and so does any config written there). /tmp is emptied after every command.
 
 Each call starts a fresh shell: cd, exported variables and background jobs don't carry over to the next call. Stdin is empty, so interactive commands won't work. Long output keeps its beginning and end.`
 }

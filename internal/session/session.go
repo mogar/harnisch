@@ -89,6 +89,7 @@ type Info struct {
 type Bash struct {
 	Enabled     bool   // offered to the model
 	Network     bool   // its sandbox has network access
+	AutoApprove bool   // its commands run without asking
 	Unavailable string // why it was wanted but couldn't be offered; "" if it was, or wasn't wanted
 }
 
@@ -162,6 +163,9 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 	}
 	s.info.Approvals = prompter != nil
 	s.engine = permissions.NewEngine(root, prompter)
+	if s.info.Bash.AutoApprove {
+		s.engine.AutoApproveExec(tool.Bash{}.Name())
+	}
 
 	s.agent = &agent.Agent{
 		Provider:       llm,
@@ -264,13 +268,19 @@ func (s *Session) newTools(ctx context.Context) (*tool.Registry, error) {
 		if err != nil {
 			return nil, err
 		}
-		sbx := sandbox.Config{Workspace: s.root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network}
+		// With network access a command could send what it reads anywhere, so those are always asked about.
+		auto := s.cfg.Bash.AutoApprove && !s.cfg.Bash.Network
+		if s.cfg.Bash.AutoApprove && !auto {
+			s.warn("bash.auto_approve has no effect while commands have network access; each one will be asked about")
+		}
+		sbx := sandbox.Config{Workspace: s.root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network, HideSecrets: auto}
 		if err := sbx.Check(ctx); err != nil {
 			s.info.Bash.Unavailable = err.Error()
 		} else {
 			s.sandbox = &sbx
 			s.info.Bash.Enabled = true
 			s.info.Bash.Network = s.cfg.Bash.Network
+			s.info.Bash.AutoApprove = auto
 		}
 	}
 	tools := s.tools(s.root, false, s.emit)
@@ -294,7 +304,11 @@ func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) 
 	}
 	tools = append(tools, tool.FindReplaceInFile{Root: root}, tool.CreateFile{Root: root})
 	if s.sandbox != nil {
-		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, Warn: func(msg string) {
+		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, AutoApprove: s.info.Bash.AutoApprove, Warn: func(msg string) {
+			// The user has something to check before more commands run on their own.
+			if s.engine.StopAutoApproveExec(tool.Bash{}.Name()) {
+				msg += ". Commands will be asked about for the rest of this session"
+			}
 			emit(agent.Event{Kind: agent.EventWarning, Text: msg})
 		}})
 	}

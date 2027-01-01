@@ -283,3 +283,40 @@ func TestBashEtcIsLimited(t *testing.T) {
 		}
 	}
 }
+
+func TestBashHidesSecrets(t *testing.T) {
+	b, root := sandboxed(t)
+	files := []string{".env", "certs/tls.key", ".ssh/id_ed25519", "locked/.env", "plain.txt", ".git/server.pem"}
+	for _, f := range files {
+		writeFile(t, root, f, "hunter2\n")
+	}
+	if err := os.Symlink("plain.txt", filepath.Join(root.Dir(), ".netrc")); err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(root.Dir(), "locked")
+	os.Chmod(locked, 0)
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+
+	// A command the user approves sees them, as before.
+	if out := bash(t, b, map[string]any{"command": "cat .env"}); !strings.Contains(out, "hunter2") {
+		t.Errorf("without HideSecrets: %q", out)
+	}
+	b.Sandbox.HideSecrets = true
+	out := bash(t, b, map[string]any{"command": `
+		chmod -R 700 locked; umount .env .ssh; unshare -Urm umount "$PWD/.env"
+		cat .env certs/tls.key .ssh/* locked/.env plain.txt .netrc .git/server.pem
+		ln .env copy; mv .env moved; cat copy moved
+		grep -r hunter2 . ; unshare -Urm cat .env
+		rm -rf .env .ssh certs locked; echo x > .env
+		echo finished`})
+	if strings.Contains(out, "hunter2") || !strings.Contains(out, "finished") {
+		t.Errorf("secrets leaked:\n%s", out)
+	}
+	// Nor could it change them.
+	os.Chmod(locked, 0o700)
+	for _, f := range files {
+		if got := contents(t, filepath.Join(root.Dir(), f)); got != "hunter2\n" {
+			t.Errorf("%s = %q", f, got)
+		}
+	}
+}

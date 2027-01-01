@@ -75,8 +75,9 @@ type Sessions struct {
 }
 
 type Bash struct {
-	Enabled bool `toml:"enabled" comment:"Offer the sandboxed bash tool."`
-	Network bool `toml:"network" comment:"Give sandboxed commands network access."`
+	Enabled     bool `toml:"enabled" comment:"Offer the sandboxed bash tool."`
+	Network     bool `toml:"network" comment:"Give sandboxed commands network access."`
+	AutoApprove bool `toml:"auto_approve" comment:"Run sandboxed commands without asking. They can change or delete any ordinary file in the workspace.\nLikely secrets are hidden from them. Commands are still asked about if network is on."`
 }
 
 type Instructions struct {

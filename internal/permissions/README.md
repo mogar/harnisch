@@ -17,8 +17,11 @@ Every tool call describes its accesses as a list of `Access{Op, Path}` pairs. Th
 
 1. **Read inside workspace** → auto-allowed
 2. **Write inside workspace** → allowed with a session or saved grant; otherwise ask (once, session, or remember)
-3. **Anything else** → approval required (paths outside workspace, missing/relative paths, exec, network, unknown ops)
-4. **No accesses specified** → approval required (engine can't evaluate the tool)
+3. **Command inside workspace** → allowed if `AutoApproveExec` is set for the tool and the call does
+   nothing else, such as use the network; otherwise ask (once only). The caller must only set it for a
+   tool whose sandbox has no network and hides secrets
+4. **Anything else** → approval required (paths outside workspace, missing/relative paths, exec, network, unknown ops)
+5. **No accesses specified** → approval required (engine can't evaluate the tool)
 
 A call only succeeds if **all** its accesses are allowed.
 
@@ -38,7 +41,7 @@ approved one call at a time. `Grants()` lists them and `Revoke(tool)` removes th
 ## Verdicts and auditing
 
 Every `Verdict` carries a `Basis` saying how it was reached (`policy`, `session_grant`,
-`saved_grant`, `user_once`, `user_session`, `user_remember`, `user_deny`, `no_prompter`,
+`saved_grant`, `auto_approve`, `user_once`, `user_session`, `user_remember`, `user_deny`, `no_prompter`,
 `prompt_failed`), plus the user's denial `Reason`. The agent writes these to the audit log; the
 engine itself does no I/O apart from the `GrantStore`.
 
