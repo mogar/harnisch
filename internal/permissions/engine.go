@@ -12,12 +12,13 @@ import (
 //
 //	read inside the workspace   → allow, unless the file is likely to hold secrets (see IsSecret)
 //	delegate to a subagent      → allow; the subagent's own calls are each checked against this policy
-//	write inside the workspace  → allow with a session or saved grant for the tool, otherwise ask (once,
-//	                              session, or remember for this workspace when a GrantStore is set);
-//	                              protected paths (see ProtectedReason) are never covered by a grant
+//	write inside the workspace  → allow with AutoApproveWrites, or a session or saved grant for the tool;
+//	                              otherwise ask (once, session, or remember for this workspace when a
+//	                              GrantStore is set). Protected paths (see ProtectedReason) and likely
+//	                              secrets are never covered by any of these
 //	command in the workspace    → allow if the tool has AutoApproveExec and the call does nothing else,
 //	                              such as use the network; otherwise ask (once only)
-//	anything else               → ask (once only); this covers secret reads, protected writes, paths
+//	anything else               → ask (once only); this covers secrets, protected writes, paths
 //	                              outside the workspace, missing or relative paths, exec, network, and
 //	                              unknown ops
 //
@@ -84,7 +85,7 @@ const (
 	BasisPolicy       Basis = "policy"        // every access is a read inside the workspace
 	BasisSessionGrant Basis = "session_grant" // covered by a grant made earlier this session
 	BasisSavedGrant   Basis = "saved_grant"   // covered by a grant saved in an earlier session
-	BasisAutoApprove  Basis = "auto_approve"  // a command the user's settings allow without asking
+	BasisAutoApprove  Basis = "auto_approve"  // a write or command the user's settings allow without asking
 	BasisUserOnce     Basis = "user_once"
 	BasisUserSession  Basis = "user_session"
 	BasisUserRemember Basis = "user_remember"
@@ -135,9 +136,10 @@ type Engine struct {
 
 	store GrantStore // nil offers no remember option
 
-	mu       sync.Mutex
-	grants   map[Grant]bool  // value: saved in the store
-	autoExec map[string]bool // tools whose commands run without asking; see AutoApproveExec
+	mu        sync.Mutex
+	grants    map[Grant]bool  // value: saved in the store
+	autoWrite bool            // see AutoApproveWrites
+	autoExec  map[string]bool // tools whose commands run without asking; see AutoApproveExec
 }
 
 func NewEngine(ws Workspace, p Prompter) *Engine {
@@ -164,22 +166,32 @@ func (e *Engine) UseGrantStore(ctx context.Context, gs GrantStore) error {
 	return nil
 }
 
+// AutoApproveWrites lets every tool write inside the workspace without asking, except to protected paths
+// and likely secrets. Like AutoApproveExec it is a setting rather than a grant: it isn't saved, listed or
+// revoked as one.
+func (e *Engine) AutoApproveWrites() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.autoWrite = true
+}
+
 // AutoApproveExec lets tool run commands in the workspace without asking. Nothing here checks what a
 // command does, so the caller must make sure the tool confines them: a sandbox with no network and
-// no sight of secrets. It is a setting rather than a grant: it isn't saved, listed or revoked as one.
+// no sight of secrets.
 func (e *Engine) AutoApproveExec(tool string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.autoExec[tool] = true
 }
 
-// StopAutoApproveExec undoes AutoApproveExec, so tool's commands are asked about again. It reports
-// whether they weren't already.
-func (e *Engine) StopAutoApproveExec(tool string) bool {
+// StopAutoApprove undoes AutoApproveWrites and AutoApproveExec, so what they allowed is asked about
+// again; grants still hold. It reports whether either was in effect.
+func (e *Engine) StopAutoApprove() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	was := e.autoExec[tool]
-	delete(e.autoExec, tool)
+	was := e.autoWrite || len(e.autoExec) > 0
+	e.autoWrite = false
+	clear(e.autoExec)
 	return was
 }
 
@@ -314,12 +326,18 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 			continue
 		case a.Op == OpDelegate && a.Path == "":
 			continue
-		case a.Op == OpWrite && inside && ProtectedReason(rel) == "":
+		case a.Op == OpWrite && inside && ProtectedReason(rel) == "" && !IsSecret(rel):
 			if saved, ok := e.grants[Grant{Tool: tool, Op: OpWrite}]; ok {
 				if saved {
 					basis = BasisSavedGrant
 				} else if basis == BasisPolicy {
 					basis = BasisSessionGrant
+				}
+				continue
+			}
+			if e.autoWrite {
+				if basis == BasisPolicy {
+					basis = BasisAutoApprove
 				}
 				continue
 			}

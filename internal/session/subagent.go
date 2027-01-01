@@ -42,7 +42,7 @@ questions, so don't ask any; if the task can't be done, say why.
 
 var modeLine = map[string]string{
 	ModeExplore: "You can read files but not change them.",
-	ModeGeneral: "The user must approve changes to files, as they must for the other agent.",
+	ModeGeneral: "Changes to files may need the user's approval, as they do for the other agent.",
 }
 
 // subagentTool hands a task to a new agent with a fresh context, and returns its final reply. The
@@ -64,7 +64,7 @@ func (subagentTool) Description() string {
 		"then returns its final reply. Use it for searches and investigations that would read a lot, so that only " +
 		"the answer takes room in your context. The subagent can't see this conversation: the prompt must say " +
 		"everything it needs, including what to put in its reply. Mode \"explore\" (the default) can only read; " +
-		"\"general\" has your tools and can change files, with the user's approval."
+		"\"general\" has your tools and can change files, with the same approvals as you."
 }
 
 func (subagentTool) Schema() json.RawMessage {

@@ -16,7 +16,9 @@ The permission engine decides whether a tool call may run, protecting the worksp
 Every tool call describes its accesses as a list of `Access{Op, Path}` pairs. The engine evaluates each access against these rules:
 
 1. **Read inside workspace** → auto-allowed
-2. **Write inside workspace** → allowed with a session or saved grant; otherwise ask (once, session, or remember)
+2. **Write inside workspace** → allowed with a session or saved grant, or if `AutoApproveWrites` is
+   set; otherwise ask (once, session, or remember). Protected paths and likely secrets are always asked
+   about, once only
 3. **Command inside workspace** → allowed if `AutoApproveExec` is set for the tool and the call does
    nothing else, such as use the network; otherwise ask (once only). The caller must only set it for a
    tool whose sandbox has no network and hides secrets

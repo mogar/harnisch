@@ -96,3 +96,40 @@ func TestNote(t *testing.T) {
 		}
 	}
 }
+
+// Neither a grant, from this session or saved, nor auto-approval covers a write to a likely secret.
+func TestSecretWriteAlwaysAsks(t *testing.T) {
+	p := &scriptedPrompter{t: t, answers: []Answer{allowSession, allowOnce, {Choice: AllowSession}, deny}}
+	e := NewEngine(dirWorkspace(ws), p)
+	ctx := context.Background()
+	secret := []Access{write(ws + "/.env")}
+
+	if v, _ := e.Authorize(ctx, "edit", []Access{write(insideFile)}); !v.Allowed {
+		t.Fatal("ordinary write denied")
+	}
+	e.AutoApproveWrites()
+	if v, _ := e.Authorize(ctx, "edit", secret); !v.Allowed || v.Basis != BasisUserOnce {
+		t.Errorf("with a grant: %+v", v)
+	}
+	// A session answer isn't offered, so it counts as once and the next write asks again.
+	if v, _ := e.Authorize(ctx, "other", secret); v.Basis != BasisUserOnce {
+		t.Errorf("session answer: %+v", v)
+	}
+	if v, _ := e.Authorize(ctx, "other", secret); v.Allowed {
+		t.Errorf("after a session answer: %+v", v)
+	}
+	if len(p.prompts) != 4 {
+		t.Fatalf("prompts = %d, want 4", len(p.prompts))
+	}
+	for _, pr := range p.prompts[1:] {
+		if len(pr.Options) != 2 || pr.Options[0] != AllowOnce || pr.Options[1] != Deny {
+			t.Errorf("options = %v, want once or deny", pr.Options)
+		}
+	}
+
+	saved := NewEngine(dirWorkspace(ws), nil) // nobody to ask, so asking means denying
+	saved.grants[Grant{Tool: "edit", Op: OpWrite}] = true
+	if v, _ := saved.Authorize(ctx, "edit", secret); v.Allowed {
+		t.Error("a saved grant covered a secret")
+	}
+}

@@ -8,7 +8,7 @@
 //	agent -provider anthropic -effort high -root ~/code/project
 //	agent -provider openai -host http://localhost:8080 -model my-model -root ~/code/project   # e.g. Loom
 //	agent -sandbox-net -root ~/code/project   # let sandboxed commands use the network
-//	agent -auto-approve-bash -root ~/code/project   # run sandboxed commands without asking
+//	agent -auto-approve -root ~/code/project   # edit files and run sandboxed commands without asking
 //	agent -show-config > ~/.config/harnisch/config.toml   # start a config file
 package main
 
@@ -87,6 +87,9 @@ func printBanner(out io.Writer, sess *session.Session) {
 	case info.Resumed > 0:
 		fmt.Fprintf(out, "resumed session %s (%d messages). Files must be re-read before they can be edited.\n", sess.ID(), info.Resumed)
 		fmt.Fprintf(out, "context: %s\n", sess.ContextUse())
+	}
+	if info.AutoApprove {
+		fmt.Fprintln(out, "files in the workspace are edited WITHOUT ASKING, except protected paths and likely secrets.")
 	}
 	switch b := info.Bash; {
 	case b.Unavailable != "":

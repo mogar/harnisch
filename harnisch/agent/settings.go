@@ -14,7 +14,7 @@ type settingFlags struct {
 	provider, host, model, effort, db string
 	numCtx, numPredict                int
 	noFallbacks, noBash, sandboxNet   bool
-	noAgentsMD, autoApproveBash       bool
+	noAgentsMD, autoApprove           bool
 }
 
 // defineSettingFlags defines the setting flags on fs. Their defaults, shown by -help, are the
@@ -32,7 +32,7 @@ func defineSettingFlags(fs *flag.FlagSet) *settingFlags {
 	fs.StringVar(&f.db, "db", "", `session database (default $XDG_DATA_HOME/harnisch/sessions.db); "off" disables saving`)
 	fs.BoolVar(&f.noBash, "no-bash", false, "don't offer the sandboxed bash tool")
 	fs.BoolVar(&f.sandboxNet, "sandbox-net", false, "give sandboxed commands network access")
-	fs.BoolVar(&f.autoApproveBash, "auto-approve-bash", false, "run sandboxed commands without asking, with likely secrets hidden from them (no effect with network access)")
+	fs.BoolVar(&f.autoApprove, "auto-approve", false, "edit files in the workspace and run sandboxed commands without asking, except for protected paths, likely secrets and commands with network access")
 	fs.BoolVar(&f.noAgentsMD, "no-agents-md", false, "don't load instructions from AGENTS.md files")
 	return f
 }
@@ -62,8 +62,8 @@ func (f *settingFlags) apply(fs *flag.FlagSet, c *config.Config) {
 			c.Bash.Enabled = !f.noBash
 		case "sandbox-net":
 			c.Bash.Network = f.sandboxNet
-		case "auto-approve-bash":
-			c.Bash.AutoApprove = f.autoApproveBash
+		case "auto-approve":
+			c.AutoApprove = f.autoApprove
 		case "no-agents-md":
 			c.Instructions.AgentsMD = !f.noAgentsMD
 		}

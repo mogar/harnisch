@@ -51,6 +51,7 @@ network = true
 | Setting | Flag | Default |
 |---|---|---|
 | `provider` | `-provider` | `ollama` |
+| `auto_approve` | `-auto-approve` | `false` |
 | `ollama.model`, `openai.model`, `anthropic.model` | `-model` (sets the chosen provider's) | `qwen3.8:27b`; none, must be set; the provider's default |
 | `ollama.host`, `openai.host` | `-host` (sets the chosen provider's) | `http://localhost:11434`; `http://localhost:8080` |
 | `ollama.num_ctx`, `ollama.num_predict` | `-num-ctx`, `-num-predict` | `32768`, `8192` |
@@ -60,7 +61,6 @@ network = true
 | `anthropic.fallbacks` | `-no-fallbacks` | `true` |
 | `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
 | `bash.enabled`, `bash.network` | `-no-bash`, `-sandbox-net` | `true`, `false` |
-| `bash.auto_approve` | `-auto-approve-bash` | `false` |
 | `instructions.agents_md` | `-no-agents-md` | `true` |
 | `subagents.enabled`, `subagents.max_turns` | | `true`, `30` |
 
@@ -156,17 +156,18 @@ A subagent stops after `subagents.max_turns` responses, and the model is told wh
 Reads inside the workspace are allowed automatically. Writes inside the workspace ask first:
 `y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
 future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
-(outside the workspace, exec, network) can only be allowed once. The one exception is sandboxed
-commands, if you turn on [auto-approval](#running-commands-without-asking).
+(outside the workspace, exec, network) can only be allowed once. To be asked less, see
+[auto-approval](#working-without-asking).
 
 Some paths inside the workspace are also asked about every time, whatever grants are in effect:
 
 * **Protected paths** (writes): `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.envrc` and
   `.gitmodules`, at any depth. Writing to these can run code outside the sandbox later: git hooks and
   config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv.
-* **Likely secrets** (reads): `.env` and `.env.*` (except `.example`/`.sample`/`.template`/`.dist`),
+* **Likely secrets** (reads and writes): `.env` and `.env.*` (except `.example`/`.sample`/`.template`/`.dist`),
   private keys (`*.pem`, `*.key`, `id_rsa`, ...), `.netrc`, `.npmrc`, and anything under `.ssh/`,
-  `.aws/` and the like. Reading one sends it to the model provider. `grep` skips these files unless
+  `.aws/` and the like. Reading one sends it to the model provider, and
+  a write can replace credentials you have no other copy of. `grep` skips these files unless
   it's pointed at one directly.
 
 `/grants` lists the grants in effect; `/revoke <tool>` or `/revoke all` removes them.
@@ -218,25 +219,28 @@ Not covered inside the sandbox: ordinary project files that you or your tools ru
 `package.json` scripts, ...) stay writable by commands, and protected paths inside `node_modules/` are
 neither read-only nor reported.
 
-### Running commands without asking
+### Working without asking
 
-`-auto-approve-bash`, or `auto_approve = true` under `[bash]`, runs commands without a prompt and relies
-on the sandbox instead. It is off by default. While it is on:
+`-auto-approve`, or `auto_approve = true` at the top of the settings file, lets the model edit files in
+the workspace and run sandboxed commands without a prompt. The two go together because a command can
+change the same files an edit can. It is off by default. While it is on:
 
-* files listed as likely secrets under Permissions can't be read or changed by commands: opening one
-  fails with "Permission denied", and directories such as `.ssh/` look empty. So do directories the
-  harness can't read. Tests that load a `*.pem` or `*.key` from the workspace will fail
-* it has no effect with `-sandbox-net`: commands with network access are always asked about
-* if a command creates a protected path, such as a nested `.git/`, commands are asked about again until
-  you restart the harness
-* every command is still written to the audit log in full, with the basis `auto_approve`. The terminal
-  shortens long ones; `-audit` shows all of it
+* edits to protected paths, likely secrets (both listed under Permissions) and anything outside the
+  workspace are still asked about, as are reads of likely secrets
+* commands can't read or change likely secrets: opening one fails with "Permission denied", and
+  directories such as `.ssh/` look empty. So do directories the harness can't read. Tests that load a
+  `*.pem` or `*.key` from the workspace will fail
+* commands with network access (`-sandbox-net`) are always asked about; edits are not
+* if a command creates a protected path, such as a nested `.git/`, commands and edits are asked about
+  again until you restart the harness
+* every edit and command is still written to the audit log, with the basis `auto_approve`. The terminal
+  shortens long commands; `-audit` shows them in full
 
 What you accept by turning it on:
 
-* commands can change or delete any ordinary file in the workspace, including uncommitted work, so the
-  prompts for the file editing tools no longer protect those files. Commit first, or use a separate clone
-* they can change files you run later outside the sandbox, such as a `Makefile`. Review the diff first
+* the model can change or delete any ordinary file in the workspace, including uncommitted work. Commit
+  first, or use a separate clone
+* it can change files you run later outside the sandbox, such as a `Makefile`. Review the diff first
 * secrets are recognised by name only. One in an ordinary file, in git history or in `.git/config` (such
   as a token in a remote's URL) can still be read, and what a command prints goes to the model provider
 

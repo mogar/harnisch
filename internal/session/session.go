@@ -79,6 +79,7 @@ type Info struct {
 	Resumed         int    // messages continued from the store; 0 for a new session
 	Instructions    string // the instructions files loaded, e.g. "AGENTS.md (42 lines)"; "" for none
 	Bash            Bash
+	AutoApprove     bool     // files in the workspace are edited without asking; see also Bash.AutoApprove
 	SavedGrants     int      // permission grants remembered for this workspace
 	Approvals       bool     // a prompter can ask the user to approve calls
 	Subagents       bool     // the model can hand tasks to subagents
@@ -163,6 +164,10 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 	}
 	s.info.Approvals = prompter != nil
 	s.engine = permissions.NewEngine(root, prompter)
+	if cfg.AutoApprove {
+		s.engine.AutoApproveWrites()
+		s.info.AutoApprove = true
+	}
 	if s.info.Bash.AutoApprove {
 		s.engine.AutoApproveExec(tool.Bash{}.Name())
 	}
@@ -269,9 +274,9 @@ func (s *Session) newTools(ctx context.Context) (*tool.Registry, error) {
 			return nil, err
 		}
 		// With network access a command could send what it reads anywhere, so those are always asked about.
-		auto := s.cfg.Bash.AutoApprove && !s.cfg.Bash.Network
-		if s.cfg.Bash.AutoApprove && !auto {
-			s.warn("bash.auto_approve has no effect while commands have network access; each one will be asked about")
+		auto := s.cfg.AutoApprove && !s.cfg.Bash.Network
+		if s.cfg.AutoApprove && !auto {
+			s.warn("auto_approve doesn't cover commands while they have network access; each one will be asked about")
 		}
 		sbx := sandbox.Config{Workspace: s.root.Dir(), HomeDir: home, Network: s.cfg.Bash.Network, HideSecrets: auto}
 		if err := sbx.Check(ctx); err != nil {
@@ -305,9 +310,9 @@ func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) 
 	tools = append(tools, tool.FindReplaceInFile{Root: root}, tool.CreateFile{Root: root})
 	if s.sandbox != nil {
 		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, AutoApprove: s.info.Bash.AutoApprove, Warn: func(msg string) {
-			// The user has something to check before more commands run on their own.
-			if s.engine.StopAutoApproveExec(tool.Bash{}.Name()) {
-				msg += ". Commands will be asked about for the rest of this session"
+			// The user has something to check before the model does more on its own.
+			if s.engine.StopAutoApprove() {
+				msg += ". Commands and edits will be asked about for the rest of this session"
 			}
 			emit(agent.Event{Kind: agent.EventWarning, Text: msg})
 		}})

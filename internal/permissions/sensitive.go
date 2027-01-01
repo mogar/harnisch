@@ -14,7 +14,7 @@ import (
 // for writes would let the model plant code there without the user seeing each change.
 //
 // Secret paths are files that commonly hold credentials. Reading one sends its contents to the model
-// provider, so each read is asked about.
+// provider, and a write can replace credentials that exist nowhere else, so each of either is asked about.
 
 // protectedDirs are directory names that are protected wherever they appear in the workspace.
 var protectedDirs = map[string]string{

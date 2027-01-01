@@ -51,12 +51,12 @@ func TestFileHoldsWithoutFlags(t *testing.T) {
 }
 
 func TestFlagsOverrideFile(t *testing.T) {
-	file := "[bash]\nnetwork = true\nauto_approve = true\n[anthropic]\nfallbacks = true\neffort = \"low\"\n"
-	cfg, err := settingsFor(t, file, "-sandbox-net=false", "-no-fallbacks", "-effort", "max", "-no-bash", "-auto-approve-bash=false", "-no-agents-md", "-db", "off")
+	file := "auto_approve = true\n[bash]\nnetwork = true\n[anthropic]\nfallbacks = true\neffort = \"low\"\n"
+	cfg, err := settingsFor(t, file, "-sandbox-net=false", "-no-fallbacks", "-effort", "max", "-no-bash", "-auto-approve=false", "-no-agents-md", "-db", "off")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Bash.Network || cfg.Bash.AutoApprove || cfg.Anthropic.Fallbacks || cfg.Anthropic.Effort != "max" ||
+	if cfg.Bash.Network || cfg.AutoApprove || cfg.Anthropic.Fallbacks || cfg.Anthropic.Effort != "max" ||
 		cfg.Bash.Enabled || cfg.Instructions.AgentsMD || cfg.Sessions.DB != "off" {
 		t.Errorf("cfg = %+v", cfg)
 	}

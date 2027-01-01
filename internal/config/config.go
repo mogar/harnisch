@@ -37,6 +37,7 @@ var Efforts = []string{"", "low", "medium", "high", "xhigh", "max"}
 // Config holds every setting. The comments are printed by -show-config, so they are written for users.
 type Config struct {
 	Provider     string       `toml:"provider" comment:"Model provider: \"ollama\", \"openai\" (any server with an OpenAI-compatible API, such as Loom)\nor \"anthropic\"."`
+	AutoApprove  bool         `toml:"auto_approve" comment:"Edit files in the workspace and run sandboxed commands without asking. Commands can change or delete\nany ordinary file there. Edits to protected paths and likely secrets are still asked about, and so\nare commands if bash.network is on."`
 	Ollama       Ollama       `toml:"ollama"`
 	OpenAI       OpenAI       `toml:"openai"`
 	Anthropic    Anthropic    `toml:"anthropic"`
@@ -75,9 +76,8 @@ type Sessions struct {
 }
 
 type Bash struct {
-	Enabled     bool `toml:"enabled" comment:"Offer the sandboxed bash tool."`
-	Network     bool `toml:"network" comment:"Give sandboxed commands network access."`
-	AutoApprove bool `toml:"auto_approve" comment:"Run sandboxed commands without asking. They can change or delete any ordinary file in the workspace.\nLikely secrets are hidden from them. Commands are still asked about if network is on."`
+	Enabled bool `toml:"enabled" comment:"Offer the sandboxed bash tool."`
+	Network bool `toml:"network" comment:"Give sandboxed commands network access."`
 }
 
 type Instructions struct {
