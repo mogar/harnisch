@@ -31,7 +31,9 @@ go build -o bin/agent ./harnisch/agent
 - `internal/agent/`: the loop, context accounting, trimming and compaction. It never writes to the
   terminal: it reports what happens as `Event`s (`events.go`), with text as produced, and each frontend
   renders them. The terminal's renderer is `harnisch/agent/render.go`.
-- `internal/tool/`: tools. `fs.go` holds the file tools and `Root`, which tracks what the model has read.
+- `internal/tool/`: tools, one to a file (`read.go`, `list.go`, `edit.go`, `create.go`, `grep.go`, `bash.go`).
+  `root.go` holds `Root`, the workspace the tools share; `seen.go` is the part of it that tracks what the
+  model has read; `files.go` reads and writes whole files for them.
 - `internal/permissions/`: the policy engine, plus protected and secret paths (`sensitive.go`).
 - `internal/sandbox/`: the bubblewrap command line, for commands (`sandbox.go`) and for MCP servers
   (`server.go`).
