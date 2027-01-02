@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,7 +114,7 @@ func TestCreateFileThroughSymlinkedDirReportsRealPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := permissions.Access{Op: permissions.OpWrite, Path: filepath.Join(outside, "new.txt")}
-	if got := call.Accesses(); len(got) != 1 || got[0] != want {
+	if got := withoutPreviews(call.Accesses()); len(got) != 1 || got[0] != want {
 		t.Errorf("Accesses() = %v, want [%v]", got, want)
 	}
 	if root.Contains(want.Path) {
@@ -162,6 +163,15 @@ func runTool(t *testing.T, tl Tool, input json.RawMessage) (string, error) {
 	return call.Run(context.Background())
 }
 
+// withoutPreviews leaves out the previews, which have tests of their own.
+func withoutPreviews(accesses []permissions.Access) []permissions.Access {
+	out := slices.Clone(accesses)
+	for i := range out {
+		out[i].Preview = ""
+	}
+	return out
+}
+
 func TestPrepareAccesses(t *testing.T) {
 	root, _ := newWorkspace(t)
 	ws := root.Dir()
@@ -186,7 +196,7 @@ func TestPrepareAccesses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Prepare: %v", err)
 			}
-			got := call.Accesses()
+			got := withoutPreviews(call.Accesses())
 			if len(got) != 1 || got[0] != tt.want {
 				t.Errorf("Accesses() = %v, want [%v]", got, tt.want)
 			}

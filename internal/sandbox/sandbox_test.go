@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -87,7 +88,7 @@ func TestScanFollowsPointers(t *testing.T) {
 	symlink(t, c, "/etc/hosts", "src/.envrc")
 	symlink(t, c, "missing", "bad/.envrc")
 	check(t, "Mounts", rel(c, c.Scan().Mounts()),
-		".bare", ".bare/worktrees/w", "w/.git", "bad/.git", "root/.git", "out/.git", "envrc.real")
+		".bare", "w/.git", "bad/.git", "root/.git", "out/.git", "envrc.real")
 }
 
 func TestCreatedSince(t *testing.T) {
@@ -155,5 +156,47 @@ func TestArgs(t *testing.T) {
 	c.Network = true
 	if args = c.Args(Protected{}, nil, c.Workspace, "true"); index("--share-net") < 0 {
 		t.Error("network not shared")
+	}
+}
+
+// git uses the config of a directory laid out as a git directory, whatever it is called.
+func TestScanFindsGitDirsByLayout(t *testing.T) {
+	c := workspace(t, map[string]string{
+		"repo.git/HEAD": "", "repo.git/objects/": "", "repo.git/refs/": "", "repo.git/config": "", "repo.git/hooks/": "",
+		// A worktree's git directory, and the repository it names, which needs no HEAD.
+		"wt/HEAD": "", "wt/commondir": "../common\n", "common/config": "",
+		"linked/HEAD": "", "linked/objects/": "", "linked/refs/": "", "real.cfg": "",
+		"ordinary/HEAD": "", "ordinary/config": "", "src/config": "", "src/refs/": "", "src/objects/": "",
+	})
+	symlink(t, c, "../real.cfg", "linked/config")
+	check(t, "Mounts", rel(c, c.Scan().Mounts()),
+		"repo.git/HEAD", "repo.git/config", "repo.git/hooks", "wt/HEAD", "wt/commondir", "common/config",
+		"linked/HEAD", "real.cfg")
+}
+
+func TestCreatedGitDirsByLayout(t *testing.T) {
+	c := workspace(t, map[string]string{"config": "", "repo.git/HEAD": "", "repo.git/objects/": "", "repo.git/refs/": ""})
+	before := c.Scan()
+	write(t, c, "repo.git/objects/ab/cd", "")
+	check(t, "ordinary use", rel(c, c.Scan().CreatedSince(before)))
+
+	// Completing the layout makes files that were already there count, in the workspace itself too.
+	write(t, c, "objects/", "")
+	write(t, c, "refs/", "")
+	write(t, c, "HEAD", "")
+	write(t, c, "repo.git/hooks/", "")
+	check(t, "created", rel(c, c.Scan().CreatedSince(before)), "HEAD", "config", "repo.git/hooks")
+}
+
+// bwrap's own environment can be read from inside the sandbox, so it must not be the harness's.
+func TestCommandPassesNoEnvironment(t *testing.T) {
+	c := workspace(t, nil)
+	c.HomeDir, c.Bwrap = t.TempDir(), "/usr/bin/bwrap"
+	cmd, err := c.Command(context.Background(), Protected{}, c.Workspace, "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Env == nil || len(cmd.Env) != 0 { // nil means the harness's environment
+		t.Errorf("Env = %#v, want empty and not nil", cmd.Env)
 	}
 }

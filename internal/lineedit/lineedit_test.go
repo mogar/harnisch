@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 type result struct {
@@ -74,11 +76,85 @@ func TestHistorySkipsInterruptedAndBlank(t *testing.T) {
 	}
 }
 
+// chunks is input that arrives in pieces, one per Read.
+type chunks []string
+
+func (c *chunks) Read(p []byte) (int, error) {
+	if len(*c) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, (*c)[0])
+	*c = (*c)[1:]
+	return n, nil
+}
+
+// The rest of a multi-line paste arrived before the question was asked, so it can't be the answer. Without
+// a question in between, it is read as more lines, as before.
+func TestReadLineWithPromptDropsEarlierInput(t *testing.T) {
+	for _, pasted := range []string{"fix this:\ra\rmore\r", "fix this:\r\na\r\nmore", "fix this:\na\n", "fix this:\r\x03"} {
+		r := newTerminalReader(&chunks{pasted, "n\r", "next\rlast\r"}, io.Discard, "> ")
+		if line, err := r.ReadLine(); line != "fix this:" || err != nil {
+			t.Fatalf("%q: ReadLine = (%q, %v)", pasted, line, err)
+		}
+		if line, err := r.ReadLineWithPrompt("allow? "); line != "n" || err != nil {
+			t.Errorf("%q: ReadLineWithPrompt = (%q, %v), want the answer given after the question", pasted, line, err)
+		}
+		for _, want := range []string{"next", "last"} {
+			if line, err := r.ReadLine(); line != want || err != nil {
+				t.Errorf("%q: ReadLine = (%q, %v), want %q", pasted, line, err, want)
+			}
+		}
+	}
+}
+
+// The terminal holds what is typed while nothing reads it, such as during a turn. That is dropped too.
+func TestReadLineWithPromptFlushesTerminal(t *testing.T) {
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	defer ptmx.Close()
+	if err := unix.IoctlSetPointerInt(int(ptmx.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	n, err := unix.IoctlGetInt(int(ptmx.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	tty, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	defer tty.Close()
+
+	prompted := make(chan struct{})
+	r := New(tty, writerFunc(func(p []byte) {
+		if strings.Contains(string(p), "allow? ") {
+			close(prompted)
+		}
+	}), "> ")
+	ptmx.WriteString("a\nunfinished")
+	go func() {
+		<-prompted
+		ptmx.WriteString("n\r")
+	}()
+	if line, err := r.ReadLineWithPrompt("allow? "); line != "n" || err != nil {
+		t.Errorf("ReadLineWithPrompt = (%q, %v), want (\"n\", nil)", line, err)
+	}
+}
+
+type writerFunc func(p []byte)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	f(p)
+	return len(p), nil
+}
+
 func TestReadLineWithPrompt(t *testing.T) {
 	// The answer "y" is read under its own prompt and kept out of history, so
 	// pressing up afterwards recalls "one".
 	var out strings.Builder
-	r := newTerminalReader(strings.NewReader("one\ry\r\x1b[A\r"), &out, "> ")
+	r := newTerminalReader(&chunks{"one\r", "y\r", "\x1b[A\r"}, &out, "> ")
 
 	if line, err := r.ReadLine(); line != "one" || err != nil {
 		t.Fatalf("ReadLine = (%q, %v)", line, err)

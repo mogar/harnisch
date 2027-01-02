@@ -31,4 +31,7 @@ for {
 - **History is in memory only.** It holds up to 100 lines and is lost when the
   process exits. If you save it to a file, use mode `0600`, because prompts
   can contain secrets.
+- **`ReadLineWithPrompt` drops earlier input.** What was typed or pasted
+  before the question was shown can't answer it. That includes the rest of a
+  multi-line paste.
 - **Multi-line paste isn't supported.** Each pasted newline submits a line.

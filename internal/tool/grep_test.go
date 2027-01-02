@@ -120,3 +120,26 @@ func TestGitignorePatterns(t *testing.T) {
 		}
 	}
 }
+
+// A symlink is judged by what it points to as well as by its own name.
+func TestGrepDoesNotFollowSymlinksToSecrets(t *testing.T) {
+	root, _ := newWorkspace(t)
+	writeFile(t, root, ".env", "NEEDLE=secret\n")
+	writeFile(t, root, ".ssh/config", "NEEDLE secret\n")
+	writeFile(t, root, "sub/plain.txt", "NEEDLE plain\n")
+	for name, target := range map[string]string{
+		"notes.txt": ".env", "chain.txt": "notes.txt", "ssh.txt": ".ssh/config", "sub/up.txt": "../.env", "ok.txt": "sub/plain.txt",
+	} {
+		if err := os.Symlink(target, filepath.Join(root.Dir(), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{".", "sub"} {
+		if out := grep(t, root, map[string]any{"pattern": "NEEDLE", "path": path}); strings.Contains(out, "secret") || !strings.Contains(out, "plain") {
+			t.Errorf("grep in %s:\n%s", path, out)
+		}
+	}
+	if out := grep(t, root, map[string]any{"pattern": "NEEDLE"}); !strings.Contains(out, "ok.txt:1:") {
+		t.Errorf("a symlink to an ordinary file was skipped:\n%s", out)
+	}
+}

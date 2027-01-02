@@ -1,7 +1,9 @@
 package permissions
 
 import (
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -44,6 +46,52 @@ func ProtectedReason(rel string) string {
 				return why
 			}
 		}
+	}
+	return ""
+}
+
+// GitDirParts are the parts of a git directory that decide what git runs: its config and hooks, and the
+// files that say where those are.
+var GitDirParts = []string{"HEAD", "config", "config.worktree", "commondir", "hooks"}
+
+const gitDirReason = "git takes this directory for a repository, and runs hooks and commands from its config"
+
+// IsGitDir reports whether git would take dir for a repository's git directory, whatever its name: running
+// any git command in or below a bare repository uses its config, with no .git in sight. Git also checks
+// what the files hold; this doesn't, so as not to depend on reading them just as git does.
+func IsGitDir(dir string) bool {
+	return gitLayout(func(name string) bool { return exists(filepath.Join(dir, name)) })
+}
+
+// gitLayout reports whether a directory with these entries is laid out as a git directory.
+func gitLayout(has func(name string) bool) bool {
+	return has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+}
+
+// exists reports whether there is anything at path, even a dangling symlink, which may come to point at
+// something later.
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// writeProtected is ProtectedReason for a write in ws, and also covers what depends on the files there: a
+// write to one of GitDirParts in a git directory, or one that would turn a directory into a git directory.
+func writeProtected(ws Workspace, rel string) string {
+	if why := ProtectedReason(rel); why != "" {
+		return why
+	}
+	dir := ws.Dir()
+	for _, name := range strings.Split(filepath.ToSlash(rel), "/") {
+		is := func(other string) bool { return strings.EqualFold(name, other) }
+		if IsGitDir(dir) {
+			if slices.ContainsFunc(GitDirParts, is) {
+				return gitDirReason
+			}
+		} else if gitLayout(func(n string) bool { return is(n) || exists(filepath.Join(dir, n)) }) {
+			return gitDirReason
+		}
+		dir = filepath.Join(dir, name)
 	}
 	return ""
 }
@@ -105,11 +153,14 @@ func Note(ws Workspace, a Access) string {
 		return ""
 	}
 	rel, inside := relTo(ws, a.Path)
+	if inside && a.Op == OpWrite {
+		if why := writeProtected(ws, rel); why != "" {
+			return "protected: " + why
+		}
+	}
 	switch {
 	case !inside:
 		return "outside workspace"
-	case a.Op == OpWrite && ProtectedReason(rel) != "":
-		return "protected: " + ProtectedReason(rel)
 	case IsSecret(rel):
 		return "may contain secrets"
 	}

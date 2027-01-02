@@ -25,11 +25,18 @@ var skipDirs = map[string]bool{"node_modules": true}
 
 // Scan finds the workspace's protected paths, at any depth. Where one is a symlink, or a .git file
 // naming a git directory elsewhere, what it points to is included if that is inside the workspace;
-// outside it, the sandbox doesn't have it at all. Directories that can't be read are passed over.
+// outside it, the sandbox doesn't have it at all. Of a git directory by another name, such as a bare
+// repository, only permissions.GitDirParts are included. Directories that can't be read are passed over.
 func (c Config) Scan() Protected {
 	p := Protected{info: make(map[string]fs.FileInfo), links: make(map[string]string)}
 	filepath.WalkDir(c.Workspace, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || path == c.Workspace {
+		if err != nil {
+			return nil
+		}
+		if path == c.Workspace {
+			if permissions.IsGitDir(path) {
+				c.protectParts(&p, path)
+			}
 			return nil
 		}
 		if permissions.ProtectedReason(d.Name()) != "" {
@@ -41,6 +48,9 @@ func (c Config) Scan() Protected {
 		}
 		if d.IsDir() && skipDirs[d.Name()] {
 			return fs.SkipDir
+		}
+		if d.IsDir() && permissions.IsGitDir(path) {
+			c.protectParts(&p, path)
 		}
 		return nil
 	})
@@ -71,6 +81,27 @@ func (c Config) protect(p *Protected, path string) {
 	// A worktree's hooks and config are in the repository it belongs to.
 	if common := pointer(filepath.Join(gitDir, "commondir"), ""); common != "" {
 		c.addGitDir(p, common)
+	}
+}
+
+// protectParts adds the parts of a git directory that decide what git runs, in dir and, as for a worktree,
+// in the directory its commondir file names. The rest stays writable, since dir may be the workspace
+// itself, or hold ordinary files too.
+func (c Config) protectParts(p *Protected, dir string) {
+	dirs := []string{dir}
+	if common := pointer(filepath.Join(dir, "commondir"), ""); common != "" {
+		if real, err := filepath.EvalSymlinks(common); err == nil && (real == c.Workspace || c.inside(real)) {
+			dirs = append(dirs, real)
+		}
+	}
+	for _, d := range dirs {
+		for _, part := range permissions.GitDirParts {
+			path := filepath.Join(d, part)
+			p.add(path)
+			if target, err := filepath.EvalSymlinks(path); err == nil && target != path && c.inside(target) {
+				p.add(target)
+			}
+		}
 	}
 }
 
@@ -130,11 +161,19 @@ func (p *Protected) add(path string) {
 }
 
 // Mounts returns the paths to mount read-only. A symlink can't be mounted over; its target is listed
-// separately.
+// separately. Paths inside a directory that is itself mounted are left out, since that covers them.
 func (p Protected) Mounts() []string {
+	mounted := func(path string) bool {
+		info := p.info[path]
+		return info != nil && info.Mode()&fs.ModeSymlink == 0
+	}
 	var out []string
 	for _, path := range p.paths {
-		if p.info[path].Mode()&fs.ModeSymlink == 0 {
+		covered := false
+		for dir := filepath.Dir(path); dir != filepath.Dir(dir) && !covered; dir = filepath.Dir(dir) {
+			covered = mounted(dir)
+		}
+		if mounted(path) && !covered {
 			out = append(out, path)
 		}
 	}

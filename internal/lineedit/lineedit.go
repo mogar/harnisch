@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -34,7 +35,8 @@ type Reader struct {
 	fd   int
 	hist *history
 
-	prompt string
+	prompt  string
+	discard bool // drop input that arrived before the next read
 
 	// Fallback mode.
 	scan *bufio.Scanner
@@ -76,6 +78,9 @@ func (r *Reader) IsTerminal() bool {
 // ReadLineWithPrompt reads one line under a temporary prompt and keeps it out of
 // history, for one-off questions asked between regular prompts. It returns the
 // same errors as ReadLine.
+//
+// On a terminal, input that arrived before the call is dropped: whoever typed or
+// pasted it hadn't seen the question, so it must not answer it.
 func (r *Reader) ReadLineWithPrompt(prompt string) (string, error) {
 	saved := r.prompt
 	r.prompt = prompt
@@ -86,7 +91,9 @@ func (r *Reader) ReadLineWithPrompt(prompt string) (string, error) {
 
 	r.t.SetPrompt(prompt)
 	r.hist.skip = true
+	r.discard = true
 	defer func() {
+		r.discard = false
 		r.t.SetPrompt(saved)
 		r.hist.skip = false
 	}()
@@ -122,6 +129,15 @@ func (r *Reader) ReadLine() (string, error) {
 		}
 		defer term.Restore(r.fd, state)
 	}
+	if r.discard {
+		r.in.buf, r.in.inject = nil, nil
+		if r.fd >= 0 {
+			// After MakeRaw, which makes a line still being typed readable.
+			if err := unix.IoctlSetInt(r.fd, unix.TCFLSH, unix.TCIFLUSH); err != nil {
+				return "", err
+			}
+		}
+	}
 
 	r.in.interrupted = false
 	line, err := r.t.ReadLine()
@@ -139,6 +155,9 @@ func (r *Reader) ReadLine() (string, error) {
 // did. The swapped sequence is always handed out in a Read of its own, so the
 // ReadLine that consumes it returns exactly at its Enter, and no earlier line
 // can be mistaken for the interrupted one.
+//
+// A Read never goes past the end of a line either, since x/term would keep what
+// follows, and ReadLineWithPrompt couldn't drop it.
 type interruptReader struct {
 	r           io.Reader
 	buf         []byte // read from r but not yet handed out
@@ -161,7 +180,14 @@ func (ir *interruptReader) Read(p []byte) (int, error) {
 		// Drop err when n > 0: the next Read of r will report it again.
 		ir.buf = tmp[:n]
 	}
-	switch i := bytes.IndexByte(ir.buf, keyCtrlC); {
+	end := len(ir.buf)
+	if i := bytes.IndexAny(ir.buf, "\r\n"); i >= 0 {
+		end = i + 1
+		if ir.buf[i] == '\r' && end < len(ir.buf) && ir.buf[end] == '\n' {
+			end++ // one line ending
+		}
+	}
+	switch i := bytes.IndexByte(ir.buf[:end], keyCtrlC); {
 	case i == 0:
 		ir.buf = ir.buf[1:]
 		ir.interrupted = true
@@ -172,7 +198,7 @@ func (ir *interruptReader) Read(p []byte) (int, error) {
 		ir.buf = ir.buf[n:]
 		return n, nil
 	default:
-		n := copy(p, ir.buf)
+		n := copy(p, ir.buf[:end])
 		ir.buf = ir.buf[n:]
 		return n, nil
 	}

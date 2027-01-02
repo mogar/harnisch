@@ -20,7 +20,8 @@ Every tool call describes its accesses as a list of `Access{Op, Path}` pairs. Th
 1. **Read inside workspace** → auto-allowed
 2. **Write inside workspace** → allowed with a session or saved grant, or if `AutoApproveWrites` is
    set; otherwise ask (once, session, or remember). Protected paths and likely secrets are always asked
-   about, once only
+   about, once only. Protected paths include the config and hooks of any directory git would take for a
+   repository, which the engine finds by looking at the files there
 3. **Command inside workspace** → allowed if `AutoApproveExec` is set for the tool and the call does
    nothing else, such as use the network; otherwise ask (once only). The caller must only set it for a
    tool whose sandbox has no network and hides secrets
@@ -57,7 +58,7 @@ engine itself does no I/O apart from the `GrantStore`.
 
 The engine presents a structured prompt showing:
 - Tool name
-- List of accesses with their operation type and path
+- List of accesses with their operation type and path, and the command or the change a write makes
 - Flag for accesses outside the workspace
 - Available choices
 
@@ -67,6 +68,8 @@ The engine presents a structured prompt showing:
 - **a / always / session** → allow for session (if offered)
 - **r / remember** → allow and remember for this workspace (if offered)
 - **n / no** → deny (with optional reason for the model)
+
+Only a denial may have more text after it; `yes, but...` is asked again.
 
 Non-terminal mode (no interactive stdin) denies all approvals automatically.
 

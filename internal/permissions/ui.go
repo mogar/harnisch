@@ -74,6 +74,9 @@ func (p *TerminalPrompter) Ask(ctx context.Context, pr Prompt) (Answer, error) {
 	}
 }
 
+// longDetail is how many lines may follow an access before it is repeated after them.
+const longDetail = 20
+
 func (p *TerminalPrompter) render(pr Prompt) {
 	if pr.Agent != "" {
 		fmt.Fprintf(p.out, "Allow %s, for subagent \"%s\", to:\n", termsafe.Strict(pr.Tool), termsafe.Strict(pr.Agent))
@@ -89,9 +92,16 @@ func (p *TerminalPrompter) render(pr Prompt) {
 			line += "  (" + note + ")"
 		}
 		fmt.Fprintln(p.out, strings.TrimRight(line, " "))
-		if a.Detail != "" {
-			for _, l := range strings.Split(a.Detail, "\n") {
+		for _, text := range []string{a.Detail, a.Preview} {
+			if text == "" {
+				continue
+			}
+			lines := strings.Split(text, "\n")
+			for _, l := range lines {
 				fmt.Fprintln(p.out, "    | "+termsafe.Strict(l))
+			}
+			if len(lines) > longDetail { // what it is about may have scrolled away
+				fmt.Fprintf(p.out, "  (%d lines, for:)\n%s\n", len(lines), strings.TrimRight(line, " "))
 			}
 		}
 	}
@@ -110,7 +120,8 @@ func (p *TerminalPrompter) render(pr Prompt) {
 	fmt.Fprintln(p.out, "  "+strings.Join(labels, ", "))
 }
 
-// parseAnswer reads "y", "a", "r", or "n [reason]" (and long forms), accepting only offered choices.
+// parseAnswer reads "y", "a", "r", or "n [reason]" (and long forms), accepting only offered choices. Only a
+// denial may have more after it: "a quick question first" is a message, not an approval.
 func parseAnswer(line string, options []Choice) (Answer, bool) {
 	word, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
 	var choice Choice
@@ -126,11 +137,15 @@ func parseAnswer(line string, options []Choice) (Answer, bool) {
 	default:
 		return Answer{}, false
 	}
+	rest = strings.TrimSpace(rest)
+	if choice != Deny && rest != "" {
+		return Answer{}, false
+	}
 	for _, c := range options {
 		if c == choice {
 			a := Answer{Choice: choice}
 			if choice == Deny {
-				a.Reason = strings.TrimSpace(rest)
+				a.Reason = rest
 			}
 			return a, true
 		}

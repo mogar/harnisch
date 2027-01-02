@@ -157,3 +157,29 @@ func TestTerminalPrompterShowsDetailSafely(t *testing.T) {
 		t.Errorf("raw control or formatting characters reached the terminal: %q", out)
 	}
 }
+
+// A message typed or pasted too early must not count as an approval because of its first word.
+func TestTerminalPrompterRejectsMessagesAsApprovals(t *testing.T) {
+	got, err, _, r := ask(t, writePrompt, line{text: "a quick question first"}, line{text: "yes but only the first"},
+		line{text: "r u sure?"}, line{text: "no thanks"})
+	if err != nil || r.reads != 4 || got != (Answer{Choice: Deny, Reason: "thanks"}) {
+		t.Errorf("answer = %+v, %v after %d reads", got, err, r.reads)
+	}
+}
+
+func TestTerminalPrompterShowsPreview(t *testing.T) {
+	a := write(insideFile)
+	a.Preview = "(new file)\n+ ok\n+ \x1b[2Khidden"
+	pr := Prompt{Tool: "create_file", Accesses: []Access{a}, Options: onceOrDeny}
+	_, _, out, _ := ask(t, pr, line{text: "n"})
+	if want := "write   " + insideFile + "\n    | (new file)\n    | + ok\n    | + \\x1b[2Khidden\n  y = "; !strings.Contains(out, want) {
+		t.Errorf("output missing %q:\n%s", want, out)
+	}
+
+	// The path is repeated after a preview that may have pushed it off the screen.
+	pr.Accesses[0].Preview = strings.Repeat("+ x\n", 50)
+	_, _, out, _ = ask(t, pr, line{text: "n"})
+	if strings.Count(out, insideFile) != 2 {
+		t.Errorf("path not repeated:\n%s", out)
+	}
+}

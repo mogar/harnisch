@@ -52,7 +52,7 @@ func (b Bash) Description() string {
 	}
 	return `Run a shell command with bash -c` + approval + `. Returns the combined stdout and stderr and the exit code.
 
-The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /opt, and the parts of /etc that common programs need). Existing .git, .vscode, .idea, .devcontainer, .envrc and .gitmodules are read-only at any depth, so git commands that only read work but commit, add, checkout and the like fail.` + secrets + ` ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist (and so does any config written there). /tmp is emptied after every command.
+The command runs in a sandbox: only the workspace is writable, and the rest of the filesystem shows just the system's programs and libraries (/usr, /opt, and the parts of /etc that common programs need). Existing .git, .vscode, .idea, .devcontainer, .envrc and .gitmodules, and the config and hooks of bare git repositories, are read-only at any depth, so git commands that only read work but commit, add, checkout and the like fail.` + secrets + ` ` + net + ` HOME is ` + sandbox.Home + `, which is kept between commands, so build caches persist (and so does any config written there). /tmp is emptied after every command.
 
 Each call starts a fresh shell: cd, exported variables and background jobs don't carry over to the next call. Stdin is empty, so interactive commands won't work. Long output keeps its beginning and end.`
 }

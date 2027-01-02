@@ -15,7 +15,7 @@ import (
 //	delegate to a subagent      → allow; the subagent's own calls are each checked against this policy
 //	write inside the workspace  → allow with AutoApproveWrites, or a session or saved grant for the tool;
 //	                              otherwise ask (once, session, or remember for this workspace when a
-//	                              GrantStore is set). Protected paths (see ProtectedReason) and likely
+//	                              GrantStore is set). Protected paths (see writeProtected) and likely
 //	                              secrets are never covered by any of these
 //	command in the workspace    → allow if the tool has AutoApproveExec and the call does nothing else,
 //	                              such as use the network; otherwise ask (once only)
@@ -358,7 +358,7 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 			continue
 		case a.Op == OpDelegate && a.Path == "":
 			continue
-		case a.Op == OpWrite && inside && ProtectedReason(rel) == "" && !IsSecret(rel):
+		case a.Op == OpWrite && inside && writeProtected(e.workspace, rel) == "" && !IsSecret(rel):
 			if saved, ok := e.grants[Grant{Tool: tool, Op: OpWrite}]; ok {
 				if saved {
 					basis = BasisSavedGrant

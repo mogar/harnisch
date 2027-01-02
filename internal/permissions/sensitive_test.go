@@ -2,6 +2,8 @@ package permissions
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -131,5 +133,37 @@ func TestSecretWriteAlwaysAsks(t *testing.T) {
 	saved.grants[Grant{Tool: "edit", Op: OpWrite}] = true
 	if v, _ := saved.Authorize(ctx, "edit", secret); v.Allowed {
 		t.Error("a saved grant covered a secret")
+	}
+}
+
+// Neither a grant nor auto-approval covers a write that could make git run something: to the config of a
+// repository by any name, or one that turns a directory into a repository.
+func TestWritesToGitDirsByLayoutAsk(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"repo.git/objects", "repo.git/refs", "half/objects", "half/refs", "wt", "plain/refs", "objects"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"repo.git/HEAD", "wt/HEAD", "HEAD"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := NewEngine(dirWorkspace(dir), nil) // nobody to ask, so asking means denying
+	e.AutoApproveWrites()
+	e.grants[Grant{Tool: "edit", Op: OpWrite}] = true
+	for path, allowed := range map[string]bool{
+		"repo.git/config": false, "repo.git/CONFIG": false, "repo.git/hooks/post-update": false, "repo.git/HEAD": false,
+		"half/HEAD": false, "wt/commondir": false, "refs/x": false, // completes the layout, in the workspace itself for the last
+		"repo.git/description": true, "repo.git/src/config": true, "half/config": true, "plain/HEAD": true, "config": true, "a.go": true,
+	} {
+		v, _ := e.Authorize(context.Background(), "edit", []Access{write(filepath.Join(dir, path))})
+		if v.Allowed != allowed {
+			t.Errorf("write to %s: allowed = %v, want %v", path, v.Allowed, allowed)
+		}
+	}
+	if got := Note(dirWorkspace(dir), write(filepath.Join(dir, "repo.git/config"))); got != "protected: "+gitDirReason {
+		t.Errorf("Note = %q", got)
 	}
 }

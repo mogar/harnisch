@@ -5,7 +5,7 @@
 //	/usr, /opt            read-only (the system's programs and libraries)
 //	/etc                  read-only, and only the files common programs need (etcPaths)
 //	the workspace         read-write, at its real path
-//	  protected paths     read-only (.git, .vscode, .envrc, ...; see Protected)
+//	  protected paths     read-only (.git, .vscode, .envrc, a bare repository's config, ...; see Protected)
 //	  likely secrets      hidden, if Config.HideSecrets is set (.env, private keys, .ssh, ...)
 //	/home/sandbox         read-write, persistent per workspace (HOME; build caches live here)
 //	/tmp                  an empty tmpfs, discarded after each command
@@ -180,6 +180,9 @@ func (c Config) Command(ctx context.Context, prot Protected, dir, script string)
 		}
 	}
 	cmd := exec.CommandContext(ctx, bwrap, c.Args(prot, hidden, dir, script)...)
+	// --clearenv clears the command's environment, not bwrap's own. Part of bwrap stays in the sandbox as
+	// process 1, where the command can read its /proc/1/environ, so it must not get the harness's API keys.
+	cmd.Env = []string{}
 	// Own process group, so a Ctrl-C at the terminal reaches the harness (which cancels ctx) rather than
 	// the command directly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

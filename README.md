@@ -165,16 +165,22 @@ future sessions, and `n [reason]` denies (the reason is passed to the model). An
 [MCP server](#mcp-servers) without network access can be allowed for the session. To be asked less, see
 [auto-approval](#working-without-asking).
 
+The prompt shows what a write will change: a new file in full, and for an edit or an overwrite the lines
+removed (`-`) and added (`+`). Nothing that changes is left out, so a large file makes a long prompt. Anything typed
+or pasted before the prompt appeared is dropped, so that it can't answer it.
+
 Some paths inside the workspace are also asked about every time, whatever grants are in effect:
 
 * **Protected paths** (writes): `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.envrc` and
   `.gitmodules`, at any depth. Writing to these can run code outside the sandbox later: git hooks and
-  config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv.
+  config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv. The same goes for a git directory by
+  any other name, such as a bare repository: its `HEAD`, `config`, `config.worktree`, `commondir` and `hooks/` are
+  protected, and so is a write that would turn an ordinary directory into one.
 * **Likely secrets** (reads and writes): `.env` and `.env.*` (except `.example`/`.sample`/`.template`/`.dist`),
   private keys (`*.pem`, `*.key`, `id_rsa`, ...), `.netrc`, `.npmrc`, and anything under `.ssh/`,
   `.aws/` and the like. Reading one sends it to the model provider, and
   a write can replace credentials you have no other copy of. `grep` skips these files unless
-  it's pointed at one directly.
+  it's pointed at one directly, and symlinks to them.
 
 `/grants` lists the grants in effect; `/revoke <tool>` or `/revoke all` removes them.
 
@@ -201,8 +207,9 @@ unless you turn on auto-approval (below); there is no session or saved grant for
 * the protected paths listed under Permissions (`.git/`, `.vscode/`, `.envrc`, ...) are read-only at
   any depth, so a command can't change hooks, tasks or config that would later run outside the
   sandbox. Git commands that only read (`status`, `diff`, `log`) work; `commit`, `add`, `checkout` and
-  the like fail. A directory holding one of these can't be deleted by a command either
-* a command can still create a protected path that didn't exist (e.g. with `git init`). The harness
+  the like fail. In a bare repository only the config, the hooks and the like are, so pushing to it works. A
+  directory holding one of these can't be deleted by a command either
+* a command can still create a protected path that didn't exist (e.g. with `git init`, bare or not). The harness
   prints a warning naming it when the command ends: check it before running git, direnv or an editor
   there. It is read-only for later commands
 * no network unless started with `-sandbox-net`

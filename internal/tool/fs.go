@@ -653,7 +653,8 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 		}
 		return fmt.Sprintf("Edited %s (%s); it now has %d lines. The changed lines, with up to %d lines around each:\n%s",
 			params.Path, changes, len(splitLines(newData)), tuning.EditContext, snippet), nil
-	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
+	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath,
+		Preview: previewReplace(params.OldText, params.NewText, params.ReplaceAll)}), nil
 }
 
 // replaceText replaces oldText in content. Unless replaceAll is set, oldText must occur exactly once.
@@ -897,14 +898,20 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 			// WalkDir doesn't descend into symlinked directories, but reading a symlink follows it.
 			// Only search symlinks that resolve to regular files inside the workspace.
 			var info os.FileInfo
+			file := path
 			if d.Type()&os.ModeSymlink != 0 {
 				target, err := g.Root.ResolvePath(path)
 				if err != nil || !g.Root.Contains(target) {
 					return nil
 				}
+				// The link's own name was checked above, but what it points to is what gets read.
+				if rel, err := filepath.Rel(g.Root.Dir(), target); err != nil || permissions.IsSecret(rel) {
+					return nil
+				}
 				if info, err = os.Stat(target); err != nil || !info.Mode().IsRegular() {
 					return nil
 				}
+				file = target
 			} else if !d.Type().IsRegular() {
 				return nil // devices, sockets, pipes
 			} else if info, err = d.Info(); err != nil {
@@ -913,7 +920,7 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 			if info.Size() > maxGrepFileBytes && path != resolvedPath {
 				return nil
 			}
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(file)
 			if err != nil {
 				if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
 					return nil
@@ -1042,5 +1049,6 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 			verb = "Overwrote"
 		}
 		return fmt.Sprintf("%s %s (%d lines).", verb, params.Path, len(splitLines(params.Contents))), nil
-	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath}), nil
+	}, permissions.Access{Op: permissions.OpWrite, Path: resolvedPath,
+		Preview: cf.Root.previewWrite(resolvedPath, params.Contents)}), nil
 }

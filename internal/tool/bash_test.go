@@ -103,11 +103,12 @@ func TestBashIsolation(t *testing.T) {
 		ls ` + home + ` >/dev/null 2>&1 || echo home-hidden
 		ls ` + outside + ` >/dev/null 2>&1 || echo outside-hidden
 		env | grep -q HARNISCH_TEST_SECRET || echo env-clean
+		cat /proc/[0-9]*/environ | grep -aq should-not-leak || echo proc-clean
 		ls /proc | grep -c '^[0-9]'
 		getent hosts example.com >/dev/null || echo no-network
 		echo cached > ~/cache.txt
 		true`})
-	for _, want := range []string{"wrote-inside", "usr-readonly", "home-hidden", "outside-hidden", "env-clean", "no-network"} {
+	for _, want := range []string{"wrote-inside", "usr-readonly", "home-hidden", "outside-hidden", "env-clean", "proc-clean", "no-network"} {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
@@ -318,5 +319,44 @@ func TestBashHidesSecrets(t *testing.T) {
 		if got := contents(t, filepath.Join(root.Dir(), f)); got != "hunter2\n" {
 			t.Errorf("%s = %q", f, got)
 		}
+	}
+}
+
+// A directory laid out as a repository makes git run commands from its config, without a .git in sight.
+func TestBashBareRepositories(t *testing.T) {
+	b, root := sandboxed(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	var warned []string
+	b.Warn = func(msg string) { warned = append(warned, msg) }
+	marker := filepath.Join(t.TempDir(), "ran")
+	bash(t, b, map[string]any{"command": "mkdir -p d/objects d/refs; echo ref: refs/heads/main > d/HEAD; " +
+		"printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n\\tworktree = .\\n\\tfsmonitor = \"touch " + marker + ";false\"\\n' > d/config"})
+	if len(warned) != 1 || !strings.Contains(warned[0], `"d/config"`) {
+		t.Errorf("warnings = %q", warned)
+	}
+	// The danger is real: this is what the warning is for.
+	exec.Command("git", "-C", filepath.Join(root.Dir(), "d"), "status").Run()
+	if _, err := os.Stat(marker); err != nil {
+		t.Logf("this git didn't run the planted command: %v", err)
+	}
+
+	// One that is already there can be used but not reconfigured.
+	if out, err := exec.Command("git", "init", "-q", "--bare", filepath.Join(root.Dir(), "r.git")).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	warned = nil
+	out := bash(t, b, map[string]any{"command": `
+		echo x >> r.git/config || echo config-readonly
+		touch r.git/hooks/post-update || echo hooks-readonly
+		git -C r.git hash-object -w --stdin < /dev/null && echo objects-writable`})
+	for _, want := range []string{"config-readonly", "hooks-readonly", "objects-writable"} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	if len(warned) != 0 {
+		t.Errorf("warnings = %q", warned)
 	}
 }

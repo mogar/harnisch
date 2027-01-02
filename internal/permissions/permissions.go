@@ -47,11 +47,14 @@ func (o Op) String() string {
 // Target is what is acted on when that isn't a path: for OpMCP, the name of the server.
 // Detail is what the user needs to see to judge the access beyond its path, e.g. the command an exec
 // runs. Policy never looks at it.
+// Preview shows what a write will change, for the prompt. Policy doesn't look at it either, and it isn't
+// kept in the audit log, which has the call's whole input.
 type Access struct {
-	Op     Op
-	Path   string
-	Target string
-	Detail string
+	Op      Op
+	Path    string
+	Target  string
+	Detail  string
+	Preview string
 }
 
 func (a Access) String() string {
