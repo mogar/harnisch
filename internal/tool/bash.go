@@ -27,9 +27,10 @@ const (
 type Bash struct {
 	Root    *Root
 	Sandbox sandbox.Config
-	// AutoApprove says that commands normally run without asking, for the description given to the model.
-	// The permission engine decides.
-	AutoApprove bool
+	// AutoApproved, if set, reports whether commands run without asking at the moment, for the description
+	// given to the model. It is asked each time, since auto-approval can stop during a session. The
+	// permission engine decides.
+	AutoApproved func() bool
 	// Warn, if set, is called when a command has created protected paths, with a message for the user.
 	// Results go only to the model.
 	Warn func(msg string)
@@ -43,7 +44,7 @@ func (b Bash) Description() string {
 		net = "Network access is available."
 	}
 	approval := ", after the user approves it"
-	if b.AutoApprove {
+	if b.AutoApproved != nil && b.AutoApproved() {
 		approval = ". It normally runs without asking the user, so take care not to delete or overwrite work that isn't yours"
 	}
 	secrets := ""

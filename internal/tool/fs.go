@@ -431,6 +431,20 @@ func renderEdits(text string, spans []editSpan, budget int) (string, []lineRange
 	return strings.TrimSuffix(b.String(), "\n"), shown
 }
 
+// maxFileBytes is the largest file the model can read or edit. A read holds the whole file in memory, since
+// edits are checked against all of its contents.
+const maxFileBytes = 10 << 20
+
+// readFile reads a file for the model to see or edit.
+func readFile(path string) ([]byte, error) {
+	data, err := readRegular(path, maxFileBytes)
+	if errors.Is(err, errTooLarge) {
+		return nil, fmt.Errorf("it is over %d MB, the most the file tools can handle; search it with grep, or take the "+
+			"part you need with a command such as sed -n or tail if you have the bash tool", maxFileBytes>>20)
+	}
+	return data, err
+}
+
 // Read File Tool
 
 type ReadFile struct{ Root *Root }
@@ -484,7 +498,7 @@ func (rf ReadFile) Prepare(input json.RawMessage) (Call, error) {
 		return nil, fmt.Errorf("failed to resolve path: %w", err)
 	}
 	return NewCall(func(ctx context.Context) (string, error) {
-		data, err := os.ReadFile(resolvedPath)
+		data, err := readFile(resolvedPath)
 		if err != nil {
 			return "", fmt.Errorf("failed to read file: %w", err)
 		}
@@ -506,7 +520,8 @@ func (ListDir) Name() string {
 }
 
 func (ListDir) Description() string {
-	return "List the contents of a directory within the workspace. Returns a JSON array of file and directory names."
+	return "List the contents of a directory. Returns one name per line, sorted, with a / after the names of " +
+		"directories. Hidden entries, whose names start with a dot, are counted but not listed."
 }
 
 func (ListDir) Schema() json.RawMessage {
@@ -543,22 +558,49 @@ func (ld ListDir) Prepare(input json.RawMessage) (Call, error) {
 			return "", fmt.Errorf("failed to read directory: %w", err)
 		}
 		names := make([]string, 0, len(entries))
+		hidden := 0
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") {
-				continue // Skip hidden files and directories.
-			}
-			if entry.IsDir() {
+			switch {
+			case strings.HasPrefix(entry.Name(), "."):
+				hidden++
+			case entry.IsDir():
 				names = append(names, entry.Name()+"/")
-			} else {
+			default:
 				names = append(names, entry.Name())
 			}
 		}
 		sort.Strings(names)
-		if len(names) == 0 {
-			return "(empty directory)", nil
-		}
-		return Truncate(strings.Join(names, "\n"), ld.Root.ResultLimit()), nil
+		return renderNames(names, hidden, ld.Root.budget()), nil
 	}, permissions.Access{Op: permissions.OpRead, Path: resolvedPath}), nil
+}
+
+// renderNames lists names, one per line, within budget bytes, and says what it leaves out: the names that
+// don't fit, and the hidden entries.
+func renderNames(names []string, hidden, budget int) string {
+	entries := "entries"
+	if hidden == 1 {
+		entries = "entry"
+	}
+	switch {
+	case len(names) == 0 && hidden == 0:
+		return "(empty directory)"
+	case len(names) == 0:
+		return fmt.Sprintf("(nothing but %d hidden %s, with a name starting with a dot)", hidden, entries)
+	}
+	shown, size := 0, 0
+	for shown < len(names) && size+len(names[shown])+1 <= budget {
+		size += len(names[shown]) + 1
+		shown++
+	}
+	out := strings.Join(names[:shown], "\n")
+	if shown < len(names) {
+		out += fmt.Sprintf("\n\n[showing the first %d of %d entries; to see the others, use ls with a pattern if you "+
+			"have the bash tool]", shown, len(names))
+	}
+	if hidden > 0 {
+		out += fmt.Sprintf("\n\n[%d hidden %s not listed]", hidden, entries)
+	}
+	return out
 }
 
 // Find and Replace in File tool
@@ -624,7 +666,7 @@ func (fr FindReplaceInFile) Prepare(input json.RawMessage) (Call, error) {
 		return nil, fmt.Errorf("failed to resolve path: %w", err)
 	}
 	return NewCall(func(ctx context.Context) (string, error) {
-		data, err := os.ReadFile(resolvedPath)
+		data, err := readFile(resolvedPath)
 		if err != nil {
 			return "", fmt.Errorf("failed to read file: %w", err)
 		}
@@ -794,7 +836,10 @@ func writeAtomic(path string, data []byte) (err error) {
 const (
 	maxGrepMatches   = 500     // stop searching after this many matching lines
 	maxGrepLineBytes = 300     // longer matching lines are shortened (e.g. minified code)
-	maxGrepFileBytes = 4 << 20 // larger files are skipped
+	maxGrepFileBytes = 4 << 20 // larger files are skipped, unless the search is of that file alone
+	// maxGrepNamedBytes is the largest file searched when the call names it. It is more than maxFileBytes, so
+	// that a log too large to read can still be searched.
+	maxGrepNamedBytes = 64 << 20
 )
 
 // grepSkipDirs are dependency and cache directories skipped unless the search starts inside them.
@@ -813,7 +858,8 @@ func (Grep) Description() string {
 	return "Search for a literal string in files. Returns matching lines as path:line: text, with 1-based line " +
 		"numbers. Searches the workspace by default. Skips hidden files and directories, files ignored by " +
 		".gitignore, dependency directories (node_modules, vendor, __pycache__), likely secrets, binary files and " +
-		"files over 4 MB, unless path names them directly. Stops after " + fmt.Sprint(maxGrepMatches) + " matches."
+		"files over 4 MB, unless path names them directly (then up to " + fmt.Sprint(maxGrepNamedBytes>>20) + " MB). " +
+		"Stops after " + fmt.Sprint(maxGrepMatches) + " matches."
 }
 
 func (Grep) Schema() json.RawMessage {
@@ -897,7 +943,6 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 			}
 			// WalkDir doesn't descend into symlinked directories, but reading a symlink follows it.
 			// Only search symlinks that resolve to regular files inside the workspace.
-			var info os.FileInfo
 			file := path
 			if d.Type()&os.ModeSymlink != 0 {
 				target, err := g.Root.ResolvePath(path)
@@ -908,34 +953,36 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 				if rel, err := filepath.Rel(g.Root.Dir(), target); err != nil || permissions.IsSecret(rel) {
 					return nil
 				}
-				if info, err = os.Stat(target); err != nil || !info.Mode().IsRegular() {
+				if info, err := os.Stat(target); err != nil || !info.Mode().IsRegular() {
 					return nil
 				}
 				file = target
-			} else if !d.Type().IsRegular() {
+			} else if !d.Type().IsRegular() && path != resolvedPath {
 				return nil // devices, sockets, pipes
-			} else if info, err = d.Info(); err != nil {
-				return nil
 			}
-			if info.Size() > maxGrepFileBytes && path != resolvedPath {
-				return nil
+			limit := int64(maxGrepFileBytes)
+			if path == resolvedPath {
+				limit = maxGrepNamedBytes
 			}
-			data, err := os.ReadFile(file)
+			data, err := readRegular(file, limit)
 			if err != nil {
-				if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
-					return nil
+				// "No matches" would be wrong about a file that the call names.
+				if path == resolvedPath {
+					return fmt.Errorf("can't read %s: %w", path, err)
 				}
-				return err
+				return nil
 			}
 			if isBinary(data) {
 				return nil
 			}
 			relPath, _ := filepath.Rel(g.Root.Dir(), path)
-			for i, line := range strings.Split(string(data), "\n") {
+			n := 0
+			for line := range strings.SplitSeq(string(data), "\n") {
+				n++
 				if !strings.Contains(line, params.Pattern) {
 					continue
 				}
-				matches = append(matches, fmt.Sprintf("%s:%d: %s", relPath, i+1, shorten(strings.TrimSuffix(line, "\r"))))
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", relPath, n, shorten(strings.TrimSuffix(line, "\r"))))
 				if len(matches) >= maxGrepMatches {
 					return errEnoughMatches
 				}
@@ -1027,7 +1074,7 @@ func (cf CreateFile) Prepare(input json.RawMessage) (Call, error) {
 			return "", fmt.Errorf("failed to create parent directories: %w", err)
 		}
 		// Overwriting is an edit of every line, so the model must have seen the whole file as it is now.
-		existing, err := os.ReadFile(resolvedPath)
+		existing, err := readFile(resolvedPath)
 		overwrite := err == nil
 		switch {
 		case overwrite:

@@ -34,7 +34,7 @@ func New(host, model string) *Client {
 		Host:  strings.TrimRight(host, "/"),
 		name:  "ollama",
 		model: model,
-		HTTP:  provider.HTTPClient(100 * time.Second),
+		HTTP:  provider.HTTPClient(),
 	}
 }
 

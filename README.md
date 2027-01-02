@@ -126,7 +126,7 @@ a private (0600) SQLite file. Keep it on a local disk, not a network share.
 ./bin/agent -db off                                 # don't save
 ```
 
-`/session` prints the current session ID, and `/new` starts a new session without restarting. Messages are append-only (enforced by the schema), and
+`/session` prints the current session ID, and `/new` starts a new session without restarting; what you allowed for the old session is asked about again. Messages are append-only (enforced by the schema), and
 each loop step is saved in a single transaction. After resuming, files must be re-read before
 they can be edited.
 
@@ -164,7 +164,7 @@ A subagent stops after `subagents.max_turns` responses, and the model is told wh
 ## Permissions
 
 Reads inside the workspace are allowed automatically. Writes inside the workspace ask first:
-`y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
+`y` allows once, `a` for the rest of the session (until you quit or use `/new`), `r` remembers the grant for this workspace in
 future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
 (outside the workspace, exec, network) can only be allowed once, except that calls to an
 [MCP server](#mcp-servers) without network access can be allowed for the session. To be asked less, see
@@ -197,7 +197,7 @@ the tool runs; if the write fails, the tool doesn't run. Each entry records the 
 session ID and workspace root it belongs to, the tool and the accesses in question, and the
 verdict with its basis and any reason. When no session is open (e.g. `-db off`) the session ID is
 left blank. Revoking grants (`/revoke <tool>` or `/revoke all`) is logged too, as a `revoke`
-entry for the affected tool (or `all tools`).
+entry for the affected tool (or `all tools`), and so is the end of a session grant on `/new`.
 
 ```sh
 ./bin/agent -audit 50 -root ~/some/project          # last 50 decisions for a workspace
@@ -285,7 +285,7 @@ change the same files an edit can. It is off by default. While it is on:
   `*.pem` or `*.key` from the workspace will fail
 * commands with network access (`-sandbox-net`) are always asked about; edits are not
 * if a command creates a protected path, such as a nested `.git/`, commands and edits are asked about
-  again until you restart the harness
+  again until you restart the harness (`/new` isn't enough), and the model is told so
 * every edit and command is still written to the audit log, with the basis `auto_approve`. The terminal
   shortens long commands; `-audit` shows them in full
 
@@ -496,7 +496,8 @@ To make the window last:
 
 - Each tool result is capped at about a tenth of the window (between 4 KB and 32 KB; about 10 KB with
   the Ollama defaults). `read_file` pages a large file within that cap, and bash keeps the start and
-  end of long output.
+  end of long output. Files over 10 MB can't be read or edited with the file tools, though `grep` can search one
+  of up to 64 MB.
 - An edit returns only the changed lines with 5 lines on each side, and `create_file` returns just
   the line count. The lines an edit shows count as read, so the model can go on editing them.
 - For Ollama and OpenAI-compatible servers, thinking from earlier turns isn't sent back; only the current turn's is. The stored

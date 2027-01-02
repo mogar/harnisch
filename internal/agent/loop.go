@@ -132,9 +132,10 @@ func (a *Agent) Turn(ctx context.Context, userText string) (err error) {
 		maxTurns = 100
 	}
 
-	specs := a.toolSpecs()
 	retried := false // whether this step has been retried after compacting
 	for turn := 0; turn < maxTurns; turn++ {
+		// Afresh for each request: what a tool says of itself can change when a call ends auto-approval.
+		specs := a.toolSpecs()
 		if err := a.makeRoom(ctx, specs); err != nil {
 			return err
 		}

@@ -39,7 +39,7 @@ var errQuit = errors.New("quit")
 func commands() []command {
 	return []command{
 		{name: "help", help: "list the commands", run: (*repl).help},
-		{name: "new", help: "start a new session (the current one stays saved), re-reading AGENTS.md", run: (*repl).newSession},
+		{name: "new", help: "start a new session (the current one stays saved), re-reading AGENTS.md and ending what was allowed for the session", run: (*repl).newSession},
 		{name: "session", help: "show the current session's ID, for -resume", run: (*repl).session},
 		{name: "usage", help: "show token usage and how full the context window is", run: (*repl).usage},
 		{name: "compact", args: "[focus]", run: (*repl).compact,

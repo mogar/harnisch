@@ -3,7 +3,6 @@ package tool
 import (
 	"bufio"
 	"bytes"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -67,7 +66,7 @@ func (g *gitignore) dirRules(dir string) []ignoreRule {
 }
 
 func readIgnoreFile(path string) []ignoreRule {
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path, maxGrepFileBytes)
 	if err != nil {
 		return nil
 	}

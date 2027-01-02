@@ -361,13 +361,21 @@ func (s *Session) endServerGrant(ctx context.Context, name, reason string) bool 
 	if !s.engine.EndServerGrant(name) {
 		return false
 	}
+	s.logGrantEnd(ctx, permissions.ServerGrant(name), reason)
+	return true
+}
+
+// logGrantEnd writes to the audit log, if there is one, that the harness ended the grant for a tool.
+func (s *Session) logGrantEnd(ctx context.Context, tool, reason string) {
+	if s.recorder.store == nil {
+		return
+	}
 	if err := s.recorder.store.AddAudit(context.WithoutCancel(ctx), store.AuditEntry{
 		SessionID: s.recorder.id, ProjectRoot: s.recorder.root, Event: store.AuditRevoke,
-		Tool: permissions.ServerGrant(name), Basis: "harness", Reason: reason,
+		Tool: tool, Basis: "harness", Reason: reason,
 	}); err != nil {
 		s.emit(agent.Event{Kind: agent.EventWarning, Text: err.Error()})
 	}
-	return true
 }
 
 // stopMCP stops the servers and ends their grants. A later call starts them afresh.

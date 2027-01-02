@@ -515,3 +515,24 @@ func TestRevokeAll(t *testing.T) {
 		t.Errorf("grants remain: store %v, engine %v", gs.grants, e.Grants())
 	}
 }
+
+func TestEndSessionGrants(t *testing.T) {
+	ctx := context.Background()
+	gs := &memGrantStore{grants: []Grant{{"saved", OpWrite}}}
+	p := &scriptedPrompter{t: t, answers: []Answer{allowSession, deny}}
+	e := NewEngine(dirWorkspace(ws), p)
+	e.UseGrantStore(ctx, gs)
+	e.Authorize(ctx, "edit", []Access{write(insideFile)})
+	if got := e.EndSessionGrants(); len(got) != 1 || got[0] != (Grant{"edit", OpWrite}) {
+		t.Errorf("ended %v", got)
+	}
+	if v, _ := e.Authorize(ctx, "edit", []Access{write(insideFile)}); v.Allowed {
+		t.Error("the session grant still holds")
+	}
+	if v, _ := e.Authorize(ctx, "saved", []Access{write(insideFile)}); !v.Allowed {
+		t.Error("the saved grant was dropped")
+	}
+	if got := e.EndSessionGrants(); len(got) != 0 {
+		t.Errorf("ended %v again", got)
+	}
+}

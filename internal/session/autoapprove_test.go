@@ -53,6 +53,14 @@ func TestAutoApprove(t *testing.T) {
 	if len(first) != 2 || !strings.Contains(first[1], "ran\n") || strings.Contains(first[1], "hunter2") {
 		t.Errorf("first command's result = %q", first)
 	}
+	// The model is told as soon as commands are asked about again, within the same turn.
+	for i, unasked := range []bool{true, true, true, false, false} {
+		for _, tl := range sc.request(i).Tools {
+			if tl.Function.Name == "bash" && strings.Contains(tl.Function.Description, "without asking") != unasked {
+				t.Errorf("request %d: want unasked = %v in the description:\n%s", i, unasked, tl.Function.Description)
+			}
+		}
+	}
 	// Only what came after the command that made a .git directory was asked about.
 	if len(prompts.prompts) != 2 || prompts.prompts[0].Accesses[0].Detail != "touch third" ||
 		prompts.prompts[1].Tool != "create_file" {

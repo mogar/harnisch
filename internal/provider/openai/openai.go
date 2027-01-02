@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
@@ -24,9 +23,6 @@ import (
 const Name = "openai"
 
 const (
-	// headerTimeout bounds the wait for a response to start. It is long because a server may first have to
-	// load the model's weights, or finish other requests.
-	headerTimeout = 10 * time.Minute
 	// maxLine is the longest line accepted in a stream. Loom sends all of a response's tool calls on one
 	// line, which then holds the whole contents of any file being written.
 	maxLine = 16 << 20
@@ -68,7 +64,7 @@ func New(host, model string, opts Options) *Client {
 		opts:      opts,
 		maxTokens: opts.MaxTokens,
 		window:    opts.ContextWindow,
-		http:      provider.HTTPClient(headerTimeout),
+		http:      provider.HTTPClient(),
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -264,5 +265,54 @@ func TestBashState(t *testing.T) {
 	_, offered := s.agent.Tools.Get("bash")
 	if offered != b.Enabled || b.Enabled == (b.Unavailable != "") || b.Network {
 		t.Errorf("bash = %+v, offered = %v", b, offered)
+	}
+}
+
+// A permission given for the session ends with it, on /new; the log says so, and also works with no log.
+func TestResetEndsSessionGrants(t *testing.T) {
+	for _, saving := range []bool{true, false} {
+		_, srv := newScripted(t,
+			calls("create_file", map[string]any{"path": "a", "contents": "x"}),
+			calls("create_file", map[string]any{"path": "b", "contents": "x"}),
+			done("ok"),
+			calls("create_file", map[string]any{"path": "c", "contents": "x"}),
+			done("ok"))
+		cfg, ws := setup(t, srv)
+		prompts := &promptRecorder{answer: permissions.Answer{Choice: permissions.AllowSession}}
+		opts := Options{Config: cfg, Workspace: ws, Prompter: prompts.factory}
+		if saving {
+			opts.Store = openStore(t)
+		}
+		s := start(t, opts)
+		if err := s.Send(context.Background(), "go"); err != nil {
+			t.Fatal(err)
+		}
+		if len(prompts.prompts) != 1 {
+			t.Fatalf("%d prompts before /new, want 1", len(prompts.prompts))
+		}
+		id := s.ID()
+		if _, _, err := s.Reset(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Grants(); len(got) != 0 {
+			t.Errorf("grants after /new = %v", got)
+		}
+		if saving {
+			log, err := opts.Store.Audit(context.Background(), s.Info().Workspace, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(log, func(e store.AuditEntry) bool {
+				return e.Event == store.AuditRevoke && e.Tool == "create_file" && e.SessionID == id
+			}) {
+				t.Errorf("the end of the grant isn't logged: %+v", log)
+			}
+		}
+		if err := s.Send(context.Background(), "go"); err != nil {
+			t.Fatal(err)
+		}
+		if len(prompts.prompts) != 2 {
+			t.Errorf("%d prompts after /new, want 2", len(prompts.prompts))
+		}
 	}
 }

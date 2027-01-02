@@ -6,9 +6,12 @@ import (
 	"time"
 )
 
-// HTTPClient returns a client for a server whose address the user gave. headerTimeout bounds the wait for a
-// response to start.
-func HTTPClient(headerTimeout time.Duration) *http.Client {
+// headerTimeout bounds the wait for a response to start. It is long because a server may first have to load
+// the model's weights, read a long prompt, or finish other requests.
+const headerTimeout = 10 * time.Minute
+
+// HTTPClient returns a client for a server whose address the user gave.
+func HTTPClient() *http.Client {
 	// Start from the default transport to keep its proxy settings and dial and TLS timeouts.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = headerTimeout

@@ -197,6 +197,13 @@ func (e *Engine) AutoApproveExec(tool string) {
 	e.autoExec[tool] = true
 }
 
+// AutoApprovesExec reports whether tool's commands run without asking now; see AutoApproveExec.
+func (e *Engine) AutoApprovesExec(tool string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.autoExec[tool]
+}
+
 // AllowServerGrants lets the user grant all calls to an MCP server for the session. The caller must make sure
 // that the server has no network access: under a grant the user doesn't see what the model sends it.
 func (e *Engine) AllowServerGrants(server string) {
@@ -214,6 +221,23 @@ func (e *Engine) EndServerGrant(server string) bool {
 	_, had := e.grants[g]
 	delete(e.grants, g)
 	return had
+}
+
+// EndSessionGrants drops the grants given for the session, keeping the saved ones, and returns those it
+// dropped, sorted by tool.
+func (e *Engine) EndSessionGrants() []Grant {
+	var ended []Grant
+	for _, g := range e.Grants() {
+		if !g.Saved {
+			ended = append(ended, g.Grant)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, g := range ended {
+		delete(e.grants, g)
+	}
+	return ended
 }
 
 // StopAutoApprove undoes AutoApproveWrites and AutoApproveExec, so what they allowed is asked about

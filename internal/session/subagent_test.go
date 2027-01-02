@@ -27,7 +27,8 @@ type wireRequest struct {
 	} `json:"messages"`
 	Tools []struct {
 		Function struct {
-			Name string `json:"name"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
 		} `json:"function"`
 	} `json:"tools"`
 }

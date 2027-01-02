@@ -60,10 +60,11 @@ func (r *Root) previewWrite(path, contents string) string {
 	if !r.hasSeen(path) {
 		return replaces + "which hasn't been read; the write will be refused)\n" + all
 	}
-	old, err := readRegular(path, maxPreviewOld)
+	data, err := readRegular(path, maxPreviewOld)
 	if err != nil {
 		return replaces + "which can't be compared: " + err.Error() + ")\n" + all
 	}
+	old := string(data)
 	if old == contents {
 		return "(the file already holds exactly this)"
 	}
@@ -87,29 +88,40 @@ func (r *Root) hasSeen(path string) bool {
 	return r.seen.files[path] != nil
 }
 
-// readRegular reads a regular file of at most limit bytes.
-func readRegular(path string, limit int64) (string, error) {
+// errTooLarge says that a file is over readRegular's limit.
+var errTooLarge = errors.New("it is too large")
+
+// readRegular reads a regular file of at most limit bytes. The file tools read everything through it: what
+// is at a path is up to the project, and a pipe would block where Ctrl-C can't reach, while a device or a
+// huge (perhaps sparse) file would fill memory.
+func readRegular(path string, limit int64) ([]byte, error) {
 	// Non-blocking, so that opening a FIFO doesn't wait for a writer; regular files ignore it.
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("it isn't a regular file")
+	switch {
+	case info.IsDir():
+		return nil, errors.New("it is a directory, not a file")
+	case !info.Mode().IsRegular():
+		return nil, errors.New("it isn't a regular file")
+	case info.Size() > limit:
+		return nil, errTooLarge
 	}
+	// The size isn't the last word: the file may be growing, and those in /proc claim to be empty.
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return "", errors.New("it is too large")
+		return nil, errTooLarge
 	}
-	return string(data), nil
+	return data, nil
 }
 
 // diffLines shows the change from old to new as one block: everything between the first and the last line

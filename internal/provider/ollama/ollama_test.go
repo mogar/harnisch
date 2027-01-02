@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
@@ -126,5 +127,13 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	_, err := New(srv.URL, "m").Stream(context.Background(), provider.Request{})
 	if err == nil || !strings.Contains(err.Error(), "redirected") || reached {
 		t.Errorf("err = %v, reached = %v", err, reached)
+	}
+}
+
+// Ollama sends nothing until the model is loaded, which takes minutes for a large one on a slow disk.
+func TestWaitsForTheModelToLoad(t *testing.T) {
+	c := New("http://localhost:11434", "m")
+	if got := c.HTTP.Transport.(*http.Transport).ResponseHeaderTimeout; got < 5*time.Minute {
+		t.Errorf("gives up after %s", got)
 	}
 }

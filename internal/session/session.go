@@ -338,7 +338,7 @@ func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) 
 	}
 	tools = append(tools, tool.FindReplaceInFile{Root: root}, tool.CreateFile{Root: root})
 	if s.sandbox != nil {
-		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, AutoApprove: s.info.Bash.AutoApprove, Warn: func(msg string) {
+		tools = append(tools, tool.Bash{Root: root, Sandbox: *s.sandbox, AutoApproved: s.commandsAutoApproved, Warn: func(msg string) {
 			// The user has something to check before the model does more on its own.
 			if s.engine.StopAutoApprove() {
 				msg += ". Commands and edits will be asked about for the rest of this session"
@@ -352,6 +352,12 @@ func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) 
 		}
 	}
 	return tools
+}
+
+// commandsAutoApproved reports whether commands run without asking now, unlike Info, which says how the
+// session started.
+func (s *Session) commandsAutoApproved() bool {
+	return s.engine.AutoApprovesExec(tool.Bash{}.Name())
 }
 
 func newRegistry(tools []tool.Tool) (*tool.Registry, error) {
@@ -447,8 +453,8 @@ func (s *Session) Compact(ctx context.Context, focus string) error {
 }
 
 // Reset starts a new conversation in the same workspace, reading the instructions files again so edits
-// to them take effect. MCP servers start afresh, so that nothing they hold from the old conversation is left,
-// and must be granted again. The previous conversation stays saved; previous is its ID ("" if it was never
+// to them take effect. MCP servers start afresh, so that nothing they hold from the old conversation is left.
+// What the user allowed for the session, MCP servers included, is asked about again; saved grants stay. The previous conversation stays saved; previous is its ID ("" if it was never
 // saved).
 func (s *Session) Reset() (previous string, r Reload, err error) {
 	if !s.mu.TryLock() {
@@ -459,9 +465,17 @@ func (s *Session) Reset() (previous string, r Reload, err error) {
 	s.subUsage = provider.Usage{}
 	s.root.ForgetSeen()
 	s.stopMCP()
+	s.endSessionGrants("the conversation ended")
 	previous = s.recorder.id
 	s.recorder.id = "" // the next message creates a new session
 	return previous, s.loadSystem(), nil
+}
+
+// endSessionGrants makes what the user allowed for the session be asked about again, and logs it.
+func (s *Session) endSessionGrants(reason string) {
+	for _, g := range s.engine.EndSessionGrants() {
+		s.logGrantEnd(context.Background(), g.Tool, reason)
+	}
 }
 
 // Close ends the session, stopping its MCP servers. It waits for a running turn.
