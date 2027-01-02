@@ -14,7 +14,7 @@ type settingFlags struct {
 	provider, host, model, effort, db string
 	numCtx, numPredict                int
 	noFallbacks, noBash, sandboxNet   bool
-	noAgentsMD, autoApprove           bool
+	noAgentsMD, autoApprove, noMCP    bool
 }
 
 // defineSettingFlags defines the setting flags on fs. Their defaults, shown by -help, are the
@@ -29,11 +29,12 @@ func defineSettingFlags(fs *flag.FlagSet) *settingFlags {
 	fs.IntVar(&f.numPredict, "num-predict", d.Ollama.NumPredict, "ollama: most tokens in one response, thinking included; reserved out of -num-ctx (0 for no limit)")
 	fs.StringVar(&f.effort, "effort", d.Anthropic.Effort, "anthropic: effort level (low, medium, high, xhigh, max; empty for the model default)")
 	fs.BoolVar(&f.noFallbacks, "no-fallbacks", false, "anthropic: disable server-side refusal fallbacks")
-	fs.StringVar(&f.db, "db", "", `session database (default $XDG_DATA_HOME/harnisch/sessions.db); "off" disables saving`)
+	fs.StringVar(&f.db, "db", "", `session database (default ~/.local/share/harnisch/sessions.db, or under $XDG_DATA_HOME if set); "off" disables saving`)
 	fs.BoolVar(&f.noBash, "no-bash", false, "don't offer the sandboxed bash tool")
 	fs.BoolVar(&f.sandboxNet, "sandbox-net", false, "give sandboxed commands network access")
 	fs.BoolVar(&f.autoApprove, "auto-approve", false, "edit files in the workspace and run sandboxed commands without asking, except for protected paths, likely secrets and commands with network access")
 	fs.BoolVar(&f.noAgentsMD, "no-agents-md", false, "don't load instructions from AGENTS.md files")
+	fs.BoolVar(&f.noMCP, "no-mcp", false, "don't start the MCP servers set up in the settings file")
 	return f
 }
 
@@ -66,6 +67,8 @@ func (f *settingFlags) apply(fs *flag.FlagSet, c *config.Config) {
 			c.AutoApprove = f.autoApprove
 		case "no-agents-md":
 			c.Instructions.AgentsMD = !f.noAgentsMD
+		case "no-mcp":
+			c.MCP.Enabled = !f.noMCP
 		}
 	})
 	if modelSet {

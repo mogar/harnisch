@@ -10,6 +10,8 @@ The permission engine decides whether a tool call may run, protecting the worksp
 | `OpWrite` | Creates or modifies a file; implies read |
 | `OpExec`  | Runs a command (effects not statically describable) |
 | `OpNetwork` | Talks to the network |
+| `OpDelegate` | Hands a task to a subagent, whose calls are each checked |
+| `OpMCP` | Calls a tool of an MCP server, named by `Access.Target` |
 
 ## Policy Rules
 
@@ -22,8 +24,11 @@ Every tool call describes its accesses as a list of `Access{Op, Path}` pairs. Th
 3. **Command inside workspace** → allowed if `AutoApproveExec` is set for the tool and the call does
    nothing else, such as use the network; otherwise ask (once only). The caller must only set it for a
    tool whose sandbox has no network and hides secrets
-4. **Anything else** → approval required (paths outside workspace, missing/relative paths, exec, network, unknown ops)
-5. **No accesses specified** → approval required (engine can't evaluate the tool)
+4. **Call to an MCP server** → allowed with a session grant for that server; otherwise ask. The grant is
+   only offered if `AllowServerGrants` was called for it, which the caller must only do for a server with no
+   network access
+5. **Anything else** → approval required (paths outside workspace, missing/relative paths, exec, network, unknown ops)
+6. **No accesses specified** → approval required (engine can't evaluate the tool)
 
 A call only succeeds if **all** its accesses are allowed.
 
@@ -37,8 +42,9 @@ When a user approves a tool's write operation inside the workspace, the engine c
   workspace start with it. Only offered when a `GrantStore` is set (`UseGrantStore`). If saving
   fails, the grant still applies for the session and the verdict carries a `Warning`.
 
-Grants are `(tool, op)` pairs and only ever cover writes inside the workspace; anything else is
-approved one call at a time. `Grants()` lists them and `Revoke(tool)` removes them (`""` for all).
+Grants are `(tool, op)` pairs. They cover writes inside the workspace, or all calls to one MCP server
+(`mcp:<server>`, never saved, and dropped by `EndServerGrant`); anything else is approved one call at a
+time. `Grants()` lists them and `Revoke(tool)` removes them (`""` for all).
 
 ## Verdicts and auditing
 

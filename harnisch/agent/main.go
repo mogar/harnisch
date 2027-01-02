@@ -101,6 +101,9 @@ func printBanner(out io.Writer, sess *session.Session) {
 	case b.Enabled:
 		fmt.Fprintln(out, "bash commands run sandboxed, without network access.")
 	}
+	for _, s := range info.MCP {
+		fmt.Fprintln(out, mcpLine(s))
+	}
 	if info.SavedGrants > 0 {
 		fmt.Fprintf(out, "%d saved permission grant(s) for this workspace; /grants lists them.\n", info.SavedGrants)
 	}
@@ -132,6 +135,7 @@ func run() error {
 		continueLast = flag.Bool("continue", false, "resume the most recent session for this workspace")
 		resumeID     = flag.String("resume", "", "resume the session with this ID")
 		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
+		reviewMCP    = flag.Bool("mcp-review", false, "decide which tools of the MCP servers in the settings file the model may have, and exit")
 		showAudit    = flag.Int("audit", 0, "print the last N permission decisions for this workspace and exit")
 	)
 	flag.Parse()
@@ -158,8 +162,8 @@ func run() error {
 	}
 	if st != nil {
 		defer st.Close()
-	} else if *continueLast || *resumeID != "" || *listSessions || *showAudit > 0 {
-		return errors.New("-continue, -resume, -sessions and -audit need the session store, which is off (-db or sessions.db)")
+	} else if *continueLast || *resumeID != "" || *listSessions || *showAudit > 0 || *reviewMCP {
+		return errors.New("-continue, -resume, -sessions, -audit and -mcp-review need the session store, which is off (-db or sessions.db)")
 	}
 
 	ctx := context.Background()
@@ -177,6 +181,12 @@ func run() error {
 	// Everything the session reports is shown through the renderer, which escapes it for the terminal.
 	render := newRenderer(os.Stdout)
 	rl := lineedit.New(os.Stdin, os.Stdout, "> ")
+	if *reviewMCP {
+		if !rl.IsTerminal() {
+			return errors.New("-mcp-review needs a terminal to ask you on")
+		}
+		return runMCPReview(ctx, cfg, *rootDir, st, rl, os.Stdout)
+	}
 	opts := session.Options{
 		Config:    cfg,
 		Workspace: *rootDir,
@@ -196,6 +206,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer sess.Close()
 	printBanner(os.Stdout, sess)
 
 	// Signal handling: SIGINT cancels the turn; SIGTERM and SIGHUP end the program.

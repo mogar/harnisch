@@ -169,9 +169,19 @@ func (b Bash) warnCreated(before sandbox.Protected) string {
 	if len(created) == 0 {
 		return ""
 	}
+	msg := DescribeCreated("the command", b.Root.Dir(), created)
+	if b.Warn != nil {
+		b.Warn(msg)
+	}
+	return msg
+}
+
+// DescribeCreated says, for the user and the model, that who has created protected paths in the workspace
+// at root, which is dangerous because of what other programs do with them.
+func DescribeCreated(who, root string, created []string) string {
 	var names []string
 	for _, p := range created[:min(len(created), maxCreatedShown)] {
-		if rel, err := filepath.Rel(b.Root.Dir(), p); err == nil {
+		if rel, err := filepath.Rel(root, p); err == nil {
 			p = rel
 		}
 		names = append(names, strconv.Quote(p))
@@ -180,11 +190,7 @@ func (b Bash) warnCreated(before sandbox.Protected) string {
 	if n := len(created) - len(names); n > 0 {
 		list += fmt.Sprintf(" and %d more", n)
 	}
-	msg := "the command created " + list + "; git, an editor or direnv may run code from there outside the sandbox, so the user should check it first"
-	if b.Warn != nil {
-		b.Warn(msg)
-	}
-	return msg
+	return who + " created " + list + "; git, an editor or direnv may run code from there outside the sandbox, so the user should check it first"
 }
 
 // headTail keeps the first head and last tail bytes written to it, so memory stays bounded however

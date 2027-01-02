@@ -18,6 +18,9 @@ const (
 	// OpDelegate hands a task to a subagent. It touches nothing itself: every tool call the subagent
 	// makes is authorized and audited on its own, so policy allows it without asking.
 	OpDelegate
+	// OpMCP calls a tool of an MCP server, a program the harness can't see into; Access.Target names the
+	// server.
+	OpMCP
 )
 
 func (o Op) String() string {
@@ -32,6 +35,8 @@ func (o Op) String() string {
 		return "network"
 	case OpDelegate:
 		return "delegate"
+	case OpMCP:
+		return "mcp"
 	default:
 		return fmt.Sprintf("op(%d)", int(o))
 	}
@@ -39,15 +44,20 @@ func (o Op) String() string {
 
 // Access is one thing a tool call will touch.
 // Path is absolute with symlinks resolved; it is empty for operations that don't act on a path.
+// Target is what is acted on when that isn't a path: for OpMCP, the name of the server.
 // Detail is what the user needs to see to judge the access beyond its path, e.g. the command an exec
 // runs. Policy never looks at it.
 type Access struct {
 	Op     Op
 	Path   string
+	Target string
 	Detail string
 }
 
 func (a Access) String() string {
+	if a.Target != "" {
+		return a.Op.String() + " " + a.Target
+	}
 	if a.Path == "" {
 		return a.Op.String()
 	}
@@ -56,7 +66,7 @@ func (a Access) String() string {
 
 // ParseOp is the inverse of Op.String for the named operations.
 func ParseOp(s string) (Op, bool) {
-	for _, o := range []Op{OpRead, OpWrite, OpExec, OpNetwork, OpDelegate} {
+	for _, o := range []Op{OpRead, OpWrite, OpExec, OpNetwork, OpDelegate, OpMCP} {
 		if o.String() == s {
 			return o, true
 		}

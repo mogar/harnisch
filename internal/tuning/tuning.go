@@ -117,3 +117,18 @@ const (
 	// per token; the low end overestimates rather than under.
 	DefaultBytesPerToken = 3.0
 )
+
+// MCP servers' tool definitions and instructions, which are in every request like the built-in tools'.
+const (
+	// MCPMaxTools is the most tools one server may offer; a server with more isn't used.
+	MCPMaxTools = 64
+	// MCPDefinitionBytes is the largest definition (description and input schema) a tool may have. A
+	// larger tool is left out rather than cut, since the user reviews exactly what the model gets.
+	MCPDefinitionBytes = 16 * 1024
+	// MCPInstructionBytes is the same for a server's instructions.
+	MCPInstructionBytes = 8 * 1024
+	// MCPWarnPct: the user is warned at startup when MCP servers' definitions and instructions fill more
+	// than this percentage of the window. It changes nothing else; a larger window, or fewer tools
+	// approved in -mcp-review, is what helps.
+	MCPWarnPct = 15
+)

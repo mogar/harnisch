@@ -33,7 +33,11 @@ go build -o bin/agent ./harnisch/agent
   renders them. The terminal's renderer is `harnisch/agent/render.go`.
 - `internal/tool/`: tools. `fs.go` holds the file tools and `Root`, which tracks what the model has read.
 - `internal/permissions/`: the policy engine, plus protected and secret paths (`sensitive.go`).
-- `internal/sandbox/`: the bubblewrap command line.
+- `internal/sandbox/`: the bubblewrap command line, for commands (`sandbox.go`) and for MCP servers
+  (`server.go`).
+- `internal/mcp/`: the client for MCP servers; only it may import the MCP SDK. It bounds and checks what a
+  server sends. `internal/session/mcp.go` decides which servers run and what the model gets of them, and holds
+  the review. `mcptest/` is a server for tests that can misbehave.
 - `internal/provider/`: the provider interface, with `ollama/`, `openai/` (any server with an
   OpenAI-compatible API, such as Loom) and `anthropic/` behind it. Only `provider/anthropic` may import
   the Anthropic SDK.
@@ -53,6 +57,10 @@ Breaking any of these is a security bug, even if every test passes.
 - The permission decision is written to the audit log before the tool runs; if the write fails, the
   tool doesn't run.
 - Commands never run outside the sandbox. If bubblewrap doesn't work, the bash tool is disabled.
+- MCP servers never run outside the sandbox, and a start is in the audit log before it happens. Nothing a
+  server says about itself reaches the model until the user has approved exactly that text. Its claims about
+  a tool, such as `readOnlyHint`, decide nothing.
+- A grant for an MCP server is only for the session, and only if the server has no network access.
 - Commands skip the prompt only if the user turned on `auto_approve`, and then only in a sandbox with no
   network and `HideSecrets` set. Edits it allows never include protected paths or likely secrets.
 - Text from the model, files or tools passes through `termsafe` before it reaches the terminal:

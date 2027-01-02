@@ -3,6 +3,7 @@ package permissions
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,9 @@ import (
 //	                              secrets are never covered by any of these
 //	command in the workspace    → allow if the tool has AutoApproveExec and the call does nothing else,
 //	                              such as use the network; otherwise ask (once only)
+//	call an MCP server's tool   → allow with a session grant for the server, which is only offered if the
+//	                              server has no network access (see AllowServerGrants); otherwise ask
+//	                              (once only). Never covered by auto-approval or a saved grant
 //	anything else               → ask (once only); this covers secrets, protected writes, paths
 //	                              outside the workspace, missing or relative paths, exec, network, and
 //	                              unknown ops
@@ -106,12 +110,16 @@ type Verdict struct {
 }
 
 // Grant is a standing approval for one tool to perform one kind of access inside the workspace.
-// Only write grants have an effect; reads inside the workspace need no grant, and nothing else can be
-// granted beyond a single call.
+// Reads inside the workspace need no grant, and apart from writes only calls to an MCP server can be
+// granted beyond a single call. Such a grant covers all the server's tools, for this session only; Tool is
+// then ServerGrant of its name.
 type Grant struct {
 	Tool string
 	Op   Op
 }
+
+// ServerGrant returns the Grant.Tool of a grant for an MCP server. No tool's name has a colon.
+func ServerGrant(server string) string { return "mcp:" + server }
 
 // GrantInfo describes a grant held by the engine.
 type GrantInfo struct {
@@ -140,6 +148,7 @@ type Engine struct {
 	grants    map[Grant]bool  // value: saved in the store
 	autoWrite bool            // see AutoApproveWrites
 	autoExec  map[string]bool // tools whose commands run without asking; see AutoApproveExec
+	servers   map[string]bool // MCP servers that can be granted; see AllowServerGrants
 }
 
 func NewEngine(ws Workspace, p Prompter) *Engine {
@@ -148,6 +157,7 @@ func NewEngine(ws Workspace, p Prompter) *Engine {
 		prompter:  p,
 		grants:    make(map[Grant]bool),
 		autoExec:  make(map[string]bool),
+		servers:   make(map[string]bool),
 	}
 }
 
@@ -161,6 +171,9 @@ func (e *Engine) UseGrantStore(ctx context.Context, gs GrantStore) error {
 	defer e.mu.Unlock()
 	e.store = gs
 	for _, g := range saved {
+		if g.Op == OpMCP {
+			continue // never saved by this build: each session must ask again
+		}
 		e.grants[g] = true
 	}
 	return nil
@@ -182,6 +195,25 @@ func (e *Engine) AutoApproveExec(tool string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.autoExec[tool] = true
+}
+
+// AllowServerGrants lets the user grant all calls to an MCP server for the session. The caller must make sure
+// that the server has no network access: under a grant the user doesn't see what the model sends it.
+func (e *Engine) AllowServerGrants(server string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.servers[server] = true
+}
+
+// EndServerGrant drops the grant for an MCP server, so its calls are asked about again, and reports whether
+// there was one.
+func (e *Engine) EndServerGrant(server string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	g := Grant{Tool: ServerGrant(server), Op: OpMCP}
+	_, had := e.grants[g]
+	delete(e.grants, g)
+	return had
 }
 
 // StopAutoApprove undoes AutoApproveWrites and AutoApproveExec, so what they allowed is asked about
@@ -258,7 +290,7 @@ func (e *Engine) Authorize(ctx context.Context, tool string, accesses []Access) 
 	options := []Choice{AllowOnce}
 	if sessionable {
 		options = append(options, AllowSession)
-		if gs != nil {
+		if gs != nil && !slices.ContainsFunc(pending, func(a Access) bool { return a.Op == OpMCP }) {
 			options = append(options, AllowRemember)
 		}
 	}
@@ -341,6 +373,13 @@ func (e *Engine) pending(tool string, accesses []Access) (pending []Access, sess
 				}
 				continue
 			}
+		case a.Op == OpMCP && a.Path == "" && a.Target != "" && e.servers[a.Target]:
+			if _, ok := e.grants[Grant{Tool: ServerGrant(a.Target), Op: OpMCP}]; ok {
+				if basis != BasisSavedGrant {
+					basis = BasisSessionGrant
+				}
+				continue
+			}
 		default:
 			sessionable = false
 		}
@@ -363,11 +402,13 @@ func onlyExecInside(ws Workspace, accesses []Access) bool {
 // grantsFor returns the distinct grants that cover accesses.
 func grantsFor(tool string, accesses []Access) []Grant {
 	var out []Grant
-	seen := map[Op]bool{}
 	for _, a := range accesses {
-		if !seen[a.Op] {
-			seen[a.Op] = true
-			out = append(out, Grant{Tool: tool, Op: a.Op})
+		g := Grant{Tool: tool, Op: a.Op}
+		if a.Op == OpMCP {
+			g.Tool = ServerGrant(a.Target)
+		}
+		if !slices.Contains(out, g) {
+			out = append(out, g)
 		}
 	}
 	return out

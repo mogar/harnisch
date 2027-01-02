@@ -46,6 +46,7 @@ func commands() []command {
 			help: "summarize the conversation so far to free up context; focus says what to keep most of"},
 		{name: "grants", help: "list the permission grants in effect", run: (*repl).grants},
 		{name: "revoke", args: "<tool|all>", help: "revoke the grants for a tool, or all of them", run: (*repl).revoke},
+		{name: "mcp", help: "show the MCP servers and their tools", run: (*repl).mcp},
 		{name: "quit", aliases: []string{"exit"}, help: "exit; Ctrl-D does too", run: func(*repl, string) error { return errQuit }},
 	}
 }
@@ -186,11 +187,55 @@ func (r *repl) grants(string) error {
 		if g.Saved {
 			scope = "saved for this workspace"
 		}
-		fmt.Fprintf(r.out, "%-16s %-6s %s\n", g.Tool, g.Op, scope)
+		fmt.Fprintf(r.out, "%-16s %-6s %s\n", termsafe.Strict(g.Tool), g.Op, scope)
 	}
 	revoke, _ := lookup("revoke")
 	fmt.Fprintf(r.out, "%s removes grants.\n", revoke.usage())
 	return nil
+}
+
+func (r *repl) mcp(string) error {
+	servers := r.sess.MCP()
+	if len(servers) == 0 {
+		fmt.Fprintln(r.out, "no MCP servers; the README says how to set one up")
+		return nil
+	}
+	for _, s := range servers {
+		fmt.Fprintln(r.out, mcpLine(s))
+		if len(s.Tools) > 0 {
+			fmt.Fprintf(r.out, "  tools: %s\n", termsafe.Strict(strings.Join(s.Tools, ", ")))
+		}
+		for _, n := range s.Notes {
+			fmt.Fprintf(r.out, "  %s\n", termsafe.Strict(n))
+		}
+		if s.Stderr != "" {
+			fmt.Fprintln(r.out, "  the end of its log:")
+			for _, l := range strings.Split(s.Stderr, "\n") {
+				fmt.Fprintf(r.out, "    | %s\n", termsafe.Strict(l))
+			}
+		}
+	}
+	return nil
+}
+
+// mcpLine describes an MCP server on one line.
+func mcpLine(s session.MCPStatus) string {
+	if s.Problem != "" {
+		return fmt.Sprintf("MCP server %s is off: %s", s.Name, termsafe.Strict(s.Problem))
+	}
+	line := fmt.Sprintf("MCP server %s: %d tool(s), sandboxed", s.Name, len(s.Tools))
+	if s.Network {
+		line += ", WITH network access"
+	} else {
+		line += ", without network access"
+	}
+	if s.WriteDir != "" {
+		line += ", can change files in " + termsafe.Strict(s.WriteDir) + "/"
+	}
+	if !s.Running {
+		line += " (stopped; the next call starts it)"
+	}
+	return line
 }
 
 func (r *repl) revoke(arg string) error {

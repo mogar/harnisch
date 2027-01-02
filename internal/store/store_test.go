@@ -381,3 +381,34 @@ func TestChildSessions(t *testing.T) {
 		t.Errorf("audit in a child session: %v", err)
 	}
 }
+
+func TestMCPReviews(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first := []MCPReview{{Item: "launch", Hash: "a", Approved: true}, {Item: "tool:x", Hash: "b"}}
+	if err := s.SaveMCPReviews(ctx, "/w", "cad", first); err != nil {
+		t.Fatal(err)
+	}
+	// Reviewing again replaces everything about that server, and nothing about others.
+	if err := s.SaveMCPReviews(ctx, "/w", "other", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMCPReviews(ctx, "/w", "cad", []MCPReview{{Item: "launch", Hash: "c", Approved: true}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.MCPReviews(ctx, "cad")
+	if err != nil || len(got) != 1 || got["launch"] != (MCPReview{Item: "launch", Hash: "c", Approved: true}) {
+		t.Errorf("cad = %+v, %v", got, err)
+	}
+	if got, _ := s.MCPReviews(ctx, "other"); len(got) != 2 || got["tool:x"].Approved {
+		t.Errorf("other = %+v", got)
+	}
+	log, err := s.Audit(ctx, "/w", 10)
+	if err != nil || len(log) != 3 || log[0].Event != AuditMCPReview || log[0].Tool != "cad" || !strings.Contains(string(log[0].Input), "tool:x") {
+		t.Errorf("audit = %+v, %v", log, err)
+	}
+}

@@ -130,11 +130,15 @@ func (t subagentTool) run(ctx context.Context, in subagentInput) (string, error)
 	if err != nil {
 		return "", err
 	}
+	system := subagentPrompt + "\n\n" + modeLine[in.Mode] + s.instructions
+	if in.Mode == ModeGeneral {
+		system += s.mcpPrompt()
+	}
 	sub := &agent.Agent{
 		Provider:       s.agent.Provider,
 		Tools:          registry,
 		Permissions:    labeled{auth: s.engine, label: label},
-		System:         subagentPrompt + "\n\n" + modeLine[in.Mode] + s.instructions,
+		System:         system,
 		MaxTurns:       s.cfg.Subagents.MaxTurns,
 		MaxResultBytes: root.ResultLimit(),
 		ForgetOutputs:  root.ForgetCalls,

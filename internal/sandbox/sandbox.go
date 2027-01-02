@@ -36,6 +36,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -82,11 +83,9 @@ var etcPaths = []string{
 	"os-release", "lsb-release", "debian_version",
 }
 
-// Args returns the bwrap arguments that run script with bash in dir, which must be inside the
-// workspace, with the paths in prot read-only and those in hidden covered up. Mount order matters: later
-// mounts go on top of earlier ones, so the workspace is bound after /tmp and /home in case it lies under
-// them, its protected paths after it, and the hidden paths last, since a protected directory can hold one.
-func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []string {
+// baseArgs returns the bwrap arguments every sandbox starts with: new namespaces, an empty environment,
+// and the system's programs and libraries. network shares the host's network, its loopback included.
+func baseArgs(network bool) []string {
 	args := []string{
 		"--unshare-all", // user, pid, ipc, uts, cgroup and network namespaces
 		"--die-with-parent",
@@ -108,11 +107,20 @@ func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []stri
 			args = append(args, "--ro-bind-try", m, m) // follows symlinks, such as resolv.conf's
 		}
 	}
-	if c.Network {
+	if network {
 		// Name lookup may go through systemd-resolved's socket; /run is otherwise absent.
 		args = append(args, "--share-net",
 			"--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve")
 	}
+	return args
+}
+
+// Args returns the bwrap arguments that run script with bash in dir, which must be inside the
+// workspace, with the paths in prot read-only and those in hidden covered up. Mount order matters: later
+// mounts go on top of earlier ones, so the workspace is bound after /tmp and /home in case it lies under
+// them, its protected paths after it, and the hidden paths last, since a protected directory can hold one.
+func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []string {
+	args := baseArgs(c.Network)
 	args = append(args,
 		"--bind", c.HomeDir, Home,
 		"--bind", c.Workspace, c.Workspace,
@@ -120,6 +128,25 @@ func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []stri
 	for _, p := range prot.Mounts() {
 		args = append(args, "--ro-bind", p, p)
 	}
+	args = append(args, hideArgs(hidden)...)
+	args = append(args, "--chdir", dir)
+	args = append(args, envArgs...)
+	return append(args, "--", "/bin/bash", "-c", script)
+}
+
+// envArgs sets the environment every sandboxed program gets.
+var envArgs = []string{
+	"--setenv", "PATH", path,
+	"--setenv", "HOME", Home,
+	"--setenv", "TMPDIR", "/tmp",
+	"--setenv", "LANG", "C.UTF-8",
+	"--setenv", "TERM", "dumb",
+	"--setenv", "NO_COLOR", "1",
+}
+
+// hideArgs returns the arguments that cover up hidden.
+func hideArgs(hidden []Hidden) []string {
+	var args []string
 	for _, h := range hidden {
 		if h.Dir {
 			args = append(args, "--tmpfs", h.Path, "--remount-ro", h.Path)
@@ -129,17 +156,6 @@ func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []stri
 			args = append(args, "--ro-bind", "/dev/null", h.Path)
 		}
 	}
-	args = append(args,
-		"--chdir", dir,
-		"--setenv", "PATH", path,
-		"--setenv", "HOME", Home,
-		"--setenv", "TMPDIR", "/tmp",
-		"--setenv", "LANG", "C.UTF-8",
-		"--setenv", "TERM", "dumb",
-		"--setenv", "NO_COLOR", "1",
-		"--",
-		"/bin/bash", "-c", script,
-	)
 	return args
 }
 
@@ -183,6 +199,9 @@ func (c Config) Check(ctx context.Context) error {
 		return err
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if why := Blocked(string(out)); why != nil {
+			return fmt.Errorf("%w (%s)", why, strings.TrimSpace(string(out)))
+		}
 		return fmt.Errorf("bubblewrap doesn't work here: %v: %s", err, out)
 	}
 	return nil

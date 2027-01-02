@@ -65,6 +65,7 @@ func (r *recorder) Record(ctx context.Context, firstSeq int, msgs []chat.Message
 type AuditAccess struct {
 	Op     string `json:"op"`
 	Path   string `json:"path,omitempty"`
+	Target string `json:"target,omitempty"`
 	Detail string `json:"detail,omitempty"`
 }
 
@@ -74,7 +75,7 @@ func (r *recorder) Audit(ctx context.Context, rec agent.AuditRecord) error {
 	}
 	acc := make([]AuditAccess, len(rec.Accesses))
 	for i, a := range rec.Accesses {
-		acc[i] = AuditAccess{Op: a.Op.String(), Path: a.Path, Detail: a.Detail}
+		acc[i] = AuditAccess{Op: a.Op.String(), Path: a.Path, Target: a.Target, Detail: a.Detail}
 	}
 	accJSON, err := json.Marshal(acc)
 	if err != nil {

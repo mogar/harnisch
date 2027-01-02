@@ -76,15 +76,15 @@ func (p *TerminalPrompter) Ask(ctx context.Context, pr Prompt) (Answer, error) {
 
 func (p *TerminalPrompter) render(pr Prompt) {
 	if pr.Agent != "" {
-		fmt.Fprintf(p.out, "Allow %s, for subagent \"%s\", to:\n", pr.Tool, termsafe.Strict(pr.Agent))
+		fmt.Fprintf(p.out, "Allow %s, for subagent \"%s\", to:\n", termsafe.Strict(pr.Tool), termsafe.Strict(pr.Agent))
 	} else {
-		fmt.Fprintf(p.out, "Allow %s to:\n", pr.Tool)
+		fmt.Fprintf(p.out, "Allow %s to:\n", termsafe.Strict(pr.Tool))
 	}
 	if len(pr.Accesses) == 0 {
 		fmt.Fprintln(p.out, "  (the tool did not say what it will access)")
 	}
 	for _, a := range pr.Accesses {
-		line := fmt.Sprintf("  %-7s %s", a.Op, termsafe.Strict(a.Path))
+		line := fmt.Sprintf("  %-7s %s", a.Op, termsafe.Strict(a.Path+a.Target))
 		if note := Note(p.ws, a); note != "" {
 			line += "  (" + note + ")"
 		}
@@ -99,6 +99,9 @@ func (p *TerminalPrompter) render(pr Prompt) {
 	labels := make([]string, 0, len(pr.Options))
 	for _, c := range pr.Options {
 		label := c.String()
+		if c == AllowSession && len(pr.Accesses) == 1 && pr.Accesses[0].Op == OpMCP {
+			label = "allow all of " + termsafe.Strict(pr.Accesses[0].Target) + "'s tools for this session"
+		}
 		if c == Deny {
 			label += " (add a reason after n to tell the model why)"
 		}

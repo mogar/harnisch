@@ -172,6 +172,19 @@ var migrations = []string{
 	ALTER TABLE sessions ADD COLUMN parent_tool_use_id TEXT NOT NULL DEFAULT '';
 	CREATE INDEX sessions_by_parent ON sessions (parent_id);
 	`,
+	`
+	-- What the user decided about each part of an MCP server when reviewing it: how it is launched, its
+	-- instructions, and each tool. hash is of exactly what was shown, so a decision lapses when that
+	-- changes. Reviewing again replaces a server's rows; the audit log keeps the history.
+	CREATE TABLE mcp_reviews (
+		server     TEXT    NOT NULL,
+		item       TEXT    NOT NULL,
+		hash       TEXT    NOT NULL,
+		approved   INTEGER NOT NULL,
+		created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+		PRIMARY KEY (server, item)
+	) WITHOUT ROWID;
+	`,
 }
 
 func (s *Store) migrate() error {
@@ -424,7 +437,7 @@ type AuditEntry struct {
 	ID          int64
 	SessionID   string // empty if the event happened before the session saved anything
 	ProjectRoot string
-	Event       string // AuditDecision or AuditRevoke
+	Event       string // one of the Audit constants
 	Tool        string
 	ToolUseID   string
 	Input       json.RawMessage
@@ -438,6 +451,10 @@ type AuditEntry struct {
 const (
 	AuditDecision = "decision"
 	AuditRevoke   = "revoke"
+	// AuditMCPStart is the start of an MCP server, written before it starts; Tool is its name.
+	AuditMCPStart = "mcp_start"
+	// AuditMCPReview is a review of an MCP server; Tool is its name, and Input the decisions.
+	AuditMCPReview = "mcp_review"
 )
 
 // AddAudit appends a permission decision to the audit log.
@@ -556,6 +573,60 @@ func (s *Store) RevokeGrants(ctx context.Context, projectRoot, sessionID, tool s
 		return 0, err
 	}
 	return int(n), tx.Commit()
+}
+
+// MCPReview is the user's decision about one part of an MCP server.
+type MCPReview struct {
+	Item     string `json:"item"`
+	Hash     string `json:"hash"`
+	Approved bool   `json:"approved"`
+}
+
+// MCPReviews returns the decisions about a server, by item.
+func (s *Store) MCPReviews(ctx context.Context, server string) (map[string]MCPReview, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT item, hash, approved FROM mcp_reviews WHERE server = ?`, server)
+	if err != nil {
+		return nil, fmt.Errorf("reading MCP reviews: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]MCPReview)
+	for rows.Next() {
+		var r MCPReview
+		if err := rows.Scan(&r.Item, &r.Hash, &r.Approved); err != nil {
+			return nil, err
+		}
+		out[r.Item] = r
+	}
+	return out, rows.Err()
+}
+
+// SaveMCPReviews replaces the decisions about a server and logs them in the audit log, in one transaction.
+// They hold in every workspace; projectRoot is the one the review was made in.
+func (s *Store) SaveMCPReviews(ctx context.Context, projectRoot, server string, reviews []MCPReview) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_reviews WHERE server = ?`, server); err != nil {
+		return fmt.Errorf("saving MCP reviews: %w", err)
+	}
+	for _, r := range reviews {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mcp_reviews (server, item, hash, approved) VALUES (?, ?, ?, ?)`,
+			server, r.Item, r.Hash, r.Approved); err != nil {
+			return fmt.Errorf("saving MCP reviews: %w", err)
+		}
+	}
+	input, err := json.Marshal(reviews)
+	if err != nil {
+		return err
+	}
+	if _, err := s.addAudit(ctx, tx, AuditEntry{
+		ProjectRoot: projectRoot, Event: AuditMCPReview, Tool: server, Input: input, Allowed: true, Basis: "user",
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func nullable(s string) any {

@@ -330,6 +330,8 @@ func (a *Agent) stream(ctx context.Context, specs []provider.ToolSpec) (chat.Mes
 func (a *Agent) execute(ctx context.Context, call chat.ToolUse) (chat.Block, error) {
 	a.emit(Event{Kind: EventToolCall, Call: call})
 	result, denied, err := a.runCall(ctx, call)
+	// Errors too: their text can come from outside the harness, such as an MCP server, at any length.
+	result.Content = tool.Truncate(result.Content, a.MaxResultBytes)
 	a.emit(Event{Kind: EventToolResult, Call: call, Result: result, Denied: denied})
 	return result, err
 }
@@ -384,7 +386,7 @@ func (a *Agent) runCall(ctx context.Context, call chat.ToolUse) (result chat.Too
 	return chat.ToolResult{
 		ID:      call.ID,
 		Name:    call.Name,
-		Content: tool.Truncate(out, a.MaxResultBytes),
+		Content: out,
 	}, false, nil
 }
 

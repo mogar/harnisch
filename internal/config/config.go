@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -45,6 +47,7 @@ type Config struct {
 	Bash         Bash         `toml:"bash"`
 	Instructions Instructions `toml:"instructions"`
 	Subagents    Subagents    `toml:"subagents"`
+	MCP          MCP          `toml:"mcp"`
 }
 
 type Ollama struct {
@@ -72,7 +75,7 @@ type Anthropic struct {
 }
 
 type Sessions struct {
-	DB string `toml:"db" comment:"Session database: a path (~/ allowed), empty for $XDG_DATA_HOME/harnisch/sessions.db, or\n\"off\" to save nothing."`
+	DB string `toml:"db" comment:"Session database: a file path (~/ allowed), \"off\" to save nothing, or empty for the default,\n~/.local/share/harnisch/sessions.db (under $XDG_DATA_HOME instead, if that is set)."`
 }
 
 type Bash struct {
@@ -87,6 +90,40 @@ type Instructions struct {
 type Subagents struct {
 	Enabled  bool `toml:"enabled" comment:"Let the model hand tasks to subagents, which work in a fresh context and report back.\nTheir tool calls need the same approvals as the model's own."`
 	MaxTurns int  `toml:"max_turns" comment:"Most model responses one subagent may take before it is stopped."`
+}
+
+// MCP configures Model Context Protocol servers: programs that offer the model more tools.
+type MCP struct {
+	Enabled bool `toml:"enabled" comment:"Start the MCP servers set up below, each as [mcp.servers.<name>]. Run with -mcp-review before first use."`
+	// Servers is keyed by name, which is part of the names of the server's tools.
+	Servers map[string]MCPServer `toml:"servers,omitempty"`
+}
+
+// MCPServer is a program that runs in a sandbox of its own. See the README's MCP section.
+type MCPServer struct {
+	Command  string   `toml:"command" comment:"Absolute path of the program. It must be under /usr or /opt, or in one of mounts."`
+	Args     []string `toml:"args"`
+	Mounts   []string `toml:"mounts" comment:"Absolute paths the server can read, such as where it is installed."`
+	WriteDir string   `toml:"write_dir" comment:"A directory in the workspace, such as \"models\", that the server can read and write. The server\nonly starts in workspaces that have it. Not allowed with network."`
+	Network  bool     `toml:"network" comment:"Give the server network access, including to services on this machine. Each call is then asked about."`
+	EnvFrom  []string `toml:"env_from" comment:"Names of environment variables to pass on to the server (not their values)."`
+	// TimeoutSeconds 0 means DefaultMCPTimeout.
+	TimeoutSeconds int `toml:"timeout_seconds" comment:"Most seconds one call may take; 0 for the default, 300."`
+}
+
+const (
+	// DefaultMCPTimeout is how long a call to an MCP server may take unless timeout_seconds says otherwise.
+	DefaultMCPTimeout = 5 * time.Minute
+	// MaxMCPTimeoutSeconds is the highest timeout_seconds allowed.
+	MaxMCPTimeoutSeconds = 3600
+)
+
+// Timeout is how long one call may take.
+func (s MCPServer) Timeout() time.Duration {
+	if s.TimeoutSeconds == 0 {
+		return DefaultMCPTimeout
+	}
+	return time.Duration(s.TimeoutSeconds) * time.Second
 }
 
 // MaxSubagentTurns is the highest subagents.max_turns allowed.
@@ -108,6 +145,7 @@ func Default() Config {
 		Bash:         Bash{Enabled: true},
 		Instructions: Instructions{AgentsMD: true},
 		Subagents:    Subagents{Enabled: true, MaxTurns: 30},
+		MCP:          MCP{Enabled: true},
 	}
 }
 
@@ -179,8 +217,21 @@ func describe(err error) string {
 		}
 		return fmt.Sprintf("line %d: %s", row, msg)
 	}
-	return err.Error()
+	msg := strings.TrimPrefix(err.Error(), "toml: ")
+	// For a list where a single value belongs, the library gives no line, so name the setting.
+	if m := listMismatch.FindStringSubmatch(msg); m != nil {
+		name := strings.ToLower(wordStart.ReplaceAllString(m[1], "${1}${3}_${2}${4}"))
+		return fmt.Sprintf("%s needs %s, but the value is a list; remove the [ ]", name, goTypeNames[m[2]])
+	}
+	return msg
 }
+
+// listMismatch matches go-toml's error for a list given to a setting that takes one value.
+var listMismatch = regexp.MustCompile(`^cannot decode TOML array into struct field \S+\.(\w+) of type (int|string|bool)$`)
+
+// wordStart finds where a word starts in a Go field name, which is how the setting's name is divided too:
+// WriteDir is write_dir, and APIKeyEnv is api_key_env.
+var wordStart = regexp.MustCompile(`([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])`)
 
 // typeMismatch matches go-toml's error for a value of the wrong type.
 var typeMismatch = regexp.MustCompile(`^cannot decode TOML (\w+) into struct field \S+ of type (\w+)$`)
@@ -230,7 +281,60 @@ func (c *Config) Validate() error {
 	if c.Subagents.MaxTurns < 1 || c.Subagents.MaxTurns > MaxSubagentTurns {
 		bad("subagents.max_turns (%d) must be between 1 and %d", c.Subagents.MaxTurns, MaxSubagentTurns)
 	}
+	for _, name := range slices.Sorted(maps.Keys(c.MCP.Servers)) {
+		for _, problem := range c.MCP.Servers[name].problems(name) {
+			bad("mcp.servers.%s: %s", name, problem)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// mcpServerName matches a server's name. It has no underscore, so that in mcp__<server>__<tool> it is clear
+// where the name ends.
+var mcpServerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$`)
+
+// problems checks what can be checked without knowing the workspace; the session checks the rest when it
+// starts the server.
+func (s MCPServer) problems(name string) []string {
+	var out []string
+	bad := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	if !mcpServerName.MatchString(name) {
+		bad("a name is up to 20 lowercase letters, digits and hyphens")
+	}
+	if !filepath.IsAbs(s.Command) {
+		bad("command %q must be an absolute path", s.Command)
+	}
+	for _, m := range s.Mounts {
+		if !filepath.IsAbs(m) {
+			bad("mount %q must be an absolute path", m)
+		} else if home, err := os.UserHomeDir(); err == nil && Within(filepath.Clean(m), home) {
+			bad("mount %q would show the server your home directory; name just what it needs", m)
+		}
+	}
+	if d := s.WriteDir; d != "" {
+		if !filepath.IsLocal(d) || filepath.Clean(d) == "." {
+			bad("write_dir %q must be a directory inside the workspace, relative to it, and not the whole workspace", d)
+		}
+		if s.Network {
+			bad("write_dir can't be combined with network, since the server could then send those files anywhere")
+		}
+	}
+	for _, v := range s.EnvFrom {
+		if !envName.MatchString(v) {
+			// Don't repeat it: it may be the value itself.
+			bad("env_from must hold names of environment variables, not values")
+		}
+	}
+	if s.TimeoutSeconds < 0 || s.TimeoutSeconds > MaxMCPTimeoutSeconds {
+		bad("timeout_seconds (%d) must be between 0 and %d", s.TimeoutSeconds, MaxMCPTimeoutSeconds)
+	}
+	return out
+}
+
+// Within reports whether path is dir or lies below it. Both must be absolute and clean.
+func Within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 // envName matches the name of an environment variable.

@@ -4,6 +4,7 @@
 
 ## ToDo
 
+* image input
 * multi-line support in input
 * print bash output in real time
 * read only git tools (status, diff, log)
@@ -22,6 +23,9 @@ go build -o bin/agent ./harnisch/agent
 ```
 
 `go run ./harnisch/agent` compiles and runs in one step for quick iteration.
+
+Commands and MCP servers need bubblewrap, which takes one more step on recent versions of Ubuntu: see
+[Setting up the sandbox](#setting-up-the-sandbox).
 
 The session store uses `mattn/go-sqlite3`, which compiles SQLite's C source via cgo, so a C compiler
 (`gcc`) is required.
@@ -59,10 +63,11 @@ network = true
 | `openai.reasoning_effort`, `openai.api_key_env` | | empty |
 | `anthropic.effort` | `-effort` | `high` |
 | `anthropic.fallbacks` | `-no-fallbacks` | `true` |
-| `sessions.db` | `-db` | `$XDG_DATA_HOME/harnisch/sessions.db` |
+| `sessions.db` | `-db` | `~/.local/share/harnisch/sessions.db` (under `$XDG_DATA_HOME` instead, if set) |
 | `bash.enabled`, `bash.network` | `-no-bash`, `-sandbox-net` | `true`, `false` |
 | `instructions.agents_md` | `-no-agents-md` | `true` |
 | `subagents.enabled`, `subagents.max_turns` | | `true`, `30` |
+| `mcp.enabled`, `mcp.servers.<name>` | `-no-mcp`, none | `true`, none; see [MCP servers](#mcp-servers) |
 
 An unknown or misspelt setting is an error, not ignored. `-config <path>` reads another file, and
 `-config off` uses only the defaults and flags.
@@ -156,7 +161,8 @@ A subagent stops after `subagents.max_turns` responses, and the model is told wh
 Reads inside the workspace are allowed automatically. Writes inside the workspace ask first:
 `y` allows once, `a` for the rest of the session, `r` remembers the grant for this workspace in
 future sessions, and `n [reason]` denies (the reason is passed to the model). Anything else
-(outside the workspace, exec, network) can only be allowed once. To be asked less, see
+(outside the workspace, exec, network) can only be allowed once, except that calls to an
+[MCP server](#mcp-servers) without network access can be allowed for the session. To be asked less, see
 [auto-approval](#working-without-asking).
 
 Some paths inside the workspace are also asked about every time, whatever grants are in effect:
@@ -186,7 +192,7 @@ entry for the affected tool (or `all tools`).
 ## Bash tool and sandbox
 
 The `bash` tool runs commands inside a [bubblewrap](https://github.com/containers/bubblewrap)
-sandbox (`apt install bubblewrap`). Every command asks for approval and shows the exact command,
+sandbox (see [Setting up the sandbox](#setting-up-the-sandbox)). Every command asks for approval and shows the exact command,
 unless you turn on auto-approval (below); there is no session or saved grant for commands. In the sandbox:
 
 * only the workspace is writable; `/usr`, `/opt` and the parts of `/etc` that common programs need
@@ -209,8 +215,8 @@ unless you turn on auto-approval (below); there is no session or saved grant for
 * commands time out (2 minutes by default, 10 at most), and Ctrl-C or a timeout kills everything
   the command started
 
-If bubblewrap is missing or doesn't work (e.g. blocked by AppArmor), the bash tool is disabled; it
-never falls back to running unsandboxed. `-no-bash` turns it off.
+If bubblewrap is missing or doesn't work, the bash tool is disabled; it never falls back to running
+unsandboxed. `-no-bash` turns it off.
 
 Not yet limited: CPU, memory and process count. A runaway command can still use the whole machine
 until it times out.
@@ -218,6 +224,38 @@ until it times out.
 Not covered inside the sandbox: ordinary project files that you or your tools run (`Makefile`,
 `package.json` scripts, ...) stay writable by commands, and protected paths inside `node_modules/` are
 neither read-only nor reported.
+
+### Setting up the sandbox
+
+Install bubblewrap, then check it from the terminal you will run the harness in:
+
+```sh
+sudo apt install bubblewrap
+bwrap --unshare-all --ro-bind / / true && echo ok
+```
+
+Ubuntu 23.10 and later keep ordinary programs from making a sandbox, with AppArmor. The check then fails with
+a message such as `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`, and the harness says that
+AppArmor is blocking bubblewrap. Ubuntu 24.04 has a profile that allows it, which isn't in use by default:
+
+```sh
+sudo apt install apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+It lets `/usr/bin/bwrap` make sandboxes while denying extra privileges to the programs inside. It applies to
+everything that uses `/usr/bin/bwrap`, and not to a copy of bubblewrap installed elsewhere. To undo it:
+
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo rm /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Turning the restriction off altogether (`kernel.apparmor_restrict_unprivileged_userns=0`) works too, but
+removes the protection for every program. The result can also differ between terminals: a program started from
+an editor such as VS Code may run under the editor's AppArmor profile, which can allow what your usual
+terminal doesn't.
 
 ### Working without asking
 
@@ -243,6 +281,87 @@ What you accept by turning it on:
 * it can change files you run later outside the sandbox, such as a `Makefile`. Review the diff first
 * secrets are recognised by name only. One in an ordinary file, in git history or in `.git/config` (such
   as a token in a remote's URL) can still be read, and what a command prints goes to the model provider
+
+## MCP servers
+
+[MCP](https://modelcontextprotocol.io) servers are programs that give the model more tools. The harness
+runs local ones, each in a bubblewrap sandbox of its own. It doesn't connect to remote servers.
+
+Set one up in your settings file. This is [SolidCraft](#solidcraft), a CAD program:
+
+```toml
+[mcp.servers.solidcraft]
+command = "/home/me/.local/opt/solidcraft/usr/bin/solidcraft-cli"
+args = ["mcp", "--headless", "--compact", "--allow-path", "."]
+mounts = ["/home/me/.local/opt/solidcraft"]
+write_dir = "models"
+```
+
+| Setting | |
+|---|---|
+| `command`, `args` | The program, by absolute path, run directly rather than through a shell |
+| `mounts` | Paths it can read, such as where it is installed. They can't overlap the workspace or go through a symlink |
+| `write_dir` | The one directory of the workspace it can see, read-write, and where it starts. The server runs only in workspaces that have this directory. Not allowed with `network` |
+| `network` | Gives it network access; off by default |
+| `env_from` | Names of environment variables to pass on, e.g. `["GITHUB_TOKEN"]` |
+| `timeout_seconds` | The most one call may take; 300 by default |
+
+Then review it, in a workspace that has its `write_dir`:
+
+```sh
+mkdir -p ~/some/project/models
+./bin/agent -mcp-review -root ~/some/project
+```
+
+This shows how the server is launched, starts it if you agree, and asks about its instructions and each of
+its tools. **Look for text that tries to direct the model**: what you approve is sent in every request. The
+decisions hold in every workspace until what you approved changes. A new or changed tool is then left out,
+and a server whose launch settings changed isn't started, until you review it again.
+
+The banner lists the servers, and `/mcp` shows their tools and recent log output. `-no-mcp` turns them all
+off. They need the session store, so `-db off` turns them off too.
+
+### What a server can do
+
+* It sees the same system directories as commands do, its `mounts`, its `write_dir`, and a home directory of
+  its own under `~/.cache/harnisch/mcp/`; not your home directory, the rest of the workspace or your
+  environment. If the [sandbox](#setting-up-the-sandbox) doesn't work, the server doesn't start.
+* In `write_dir`, protected paths (see [Permissions](#permissions)) are read-only and likely secrets hidden,
+  as they were when the server started.
+* Every call asks for approval and shows exactly what will be sent. `a` allows all of that server's tools for
+  the session, if it has no network access. That ends when you quit, on `/new`, or with
+  `/revoke mcp:<server>`, and can't be saved. It also ends, with a warning, if the server creates a protected
+  path such as `models/.envrc`. `-auto-approve` doesn't cover MCP servers.
+* Starts, reviews and calls are in the audit log.
+* Subagents in `general` mode can use the tools, with the same approvals. Those in `explore` mode can't.
+
+Only text comes back to the model; images are replaced by a note. Resources, prompts, and servers' requests
+for input or completions aren't supported.
+
+A server keeps its state between calls, so `/new` restarts it. If it crashes, the next call starts it again
+and the model is told that unsaved work is gone. The failed call isn't repeated, since it may have taken
+effect.
+
+What you accept by using one:
+
+* under a session grant, it can change or delete anything in `write_dir` without asking. Commit first
+* with `network = true` it can reach services on this machine too, such as Ollama, and can send anything it is
+  given, including a token from `env_from`, anywhere
+* what its tools return can try to steer the model, as anything the model reads can
+* an update to the program isn't noticed unless it changes the tools' definitions
+* its definitions take room in every request. The review shows how much, and the harness warns if it is a lot
+
+### SolidCraft
+
+In the sandbox SolidCraft runs without its window and can't connect to one that is open, so open the files it
+saves to look at a part. It can only open files in `models/`; copy others there first. Its tools take about
+a quarter of the default Ollama window, so raise `-num-ctx` if the model fits in memory with more.
+
+To run the test that builds a part with the real program:
+
+```sh
+HARNISCH_SOLIDCRAFT=~/.local/opt/solidcraft go test -run TestSolidCraft ./internal/session
+```
 
 ## Models Providers Supported
 

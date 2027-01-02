@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -45,7 +46,7 @@ func TestDefaultsAreValid(t *testing.T) {
 func TestMissingFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), FileName)
 	cfg, found, err := Load(missing, false)
-	if err != nil || found || cfg != Default() {
+	if err != nil || found || !reflect.DeepEqual(cfg, Default()) {
 		t.Errorf("optional missing file: cfg=%+v found=%v err=%v; want the defaults", cfg, found, err)
 	}
 	if _, _, err := Load(missing, true); err == nil {
@@ -67,7 +68,7 @@ network = true
 	want.Provider = "anthropic"
 	want.Anthropic.Effort = "medium"
 	want.Bash.Network = true
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -192,7 +193,7 @@ func TestTOMLRoundTrips(t *testing.T) {
 	if !strings.Contains(text, "# Give sandboxed commands network access.") {
 		t.Errorf("the settings aren't explained:\n%s", text)
 	}
-	if got := load(t, text); got != cfg {
+	if got := load(t, text); !reflect.DeepEqual(got, cfg) {
 		t.Errorf("round trip:\ngot  %+v\nwant %+v", got, cfg)
 	}
 }

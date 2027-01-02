@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func settingsFor(t *testing.T, file string, args ...string) (config.Config, erro
 
 func TestNoFileNoFlagsGivesDefaults(t *testing.T) {
 	cfg, err := settingsFor(t, "")
-	if err != nil || cfg != config.Default() {
+	if err != nil || !reflect.DeepEqual(cfg, config.Default()) {
 		t.Errorf("cfg = %+v, err = %v", cfg, err)
 	}
 }
@@ -52,12 +53,12 @@ func TestFileHoldsWithoutFlags(t *testing.T) {
 
 func TestFlagsOverrideFile(t *testing.T) {
 	file := "auto_approve = true\n[bash]\nnetwork = true\n[anthropic]\nfallbacks = true\neffort = \"low\"\n"
-	cfg, err := settingsFor(t, file, "-sandbox-net=false", "-no-fallbacks", "-effort", "max", "-no-bash", "-auto-approve=false", "-no-agents-md", "-db", "off")
+	cfg, err := settingsFor(t, file, "-sandbox-net=false", "-no-fallbacks", "-effort", "max", "-no-bash", "-auto-approve=false", "-no-agents-md", "-no-mcp", "-db", "off")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Bash.Network || cfg.AutoApprove || cfg.Anthropic.Fallbacks || cfg.Anthropic.Effort != "max" ||
-		cfg.Bash.Enabled || cfg.Instructions.AgentsMD || cfg.Sessions.DB != "off" {
+		cfg.Bash.Enabled || cfg.MCP.Enabled || cfg.Instructions.AgentsMD || cfg.Sessions.DB != "off" {
 		t.Errorf("cfg = %+v", cfg)
 	}
 }

@@ -79,9 +79,10 @@ type Info struct {
 	Resumed         int    // messages continued from the store; 0 for a new session
 	Instructions    string // the instructions files loaded, e.g. "AGENTS.md (42 lines)"; "" for none
 	Bash            Bash
-	AutoApprove     bool     // files in the workspace are edited without asking; see also Bash.AutoApprove
-	SavedGrants     int      // permission grants remembered for this workspace
-	Approvals       bool     // a prompter can ask the user to approve calls
+	AutoApprove     bool // files in the workspace are edited without asking; see also Bash.AutoApprove
+	SavedGrants     int  // permission grants remembered for this workspace
+	Approvals       bool // a prompter can ask the user to approve calls
+	MCP             []MCPStatus
 	Subagents       bool     // the model can hand tasks to subagents
 	Warnings        []string // problems that don't stop the session, worded for the user
 }
@@ -114,14 +115,17 @@ type Session struct {
 	sandbox *sandbox.Config
 	// instructions is the instructions files' part of the system prompt, which subagents get too.
 	instructions string
+	// mcp holds the MCP servers whose tools the model is offered, and mcpOff the ones it isn't, and why.
+	mcp    []*mcpServer
+	mcpOff []MCPStatus
 	// subUsage is the tokens subagents have used since the session (or the last Reset) started.
 	subUsage provider.Usage
 
 	mu sync.Mutex // held while the agent is in use
 }
 
-// New starts a session.
-func New(ctx context.Context, opts Options) (*Session, error) {
+// New starts a session. The caller must Close it.
+func New(ctx context.Context, opts Options) (_ *Session, err error) {
 	cfg := opts.Config
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -140,6 +144,11 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 		events:   opts.Events,
 	}
 	s.info.Workspace = root.Dir()
+	defer func() {
+		if err != nil {
+			s.stopMCP()
+		}
+	}()
 
 	llm := s.newProvider(ctx)
 	s.info.Provider, s.info.Model = llm.Name(), llm.Model()
@@ -153,6 +162,7 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
+	s.startMCP(ctx, llm.Capabilities().MaxInputTokens, resumed != nil)
 	registry, err := s.newTools(ctx)
 	if err != nil {
 		return nil, err
@@ -170,6 +180,14 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 	}
 	if s.info.Bash.AutoApprove {
 		s.engine.AutoApproveExec(tool.Bash{}.Name())
+	}
+
+	for _, m := range s.mcp {
+		// With network access a server could send what it is given anywhere, so those calls are always
+		// asked about.
+		if !m.cfg.Network {
+			s.engine.AllowServerGrants(m.name)
+		}
 	}
 
 	s.agent = &agent.Agent{
@@ -317,6 +335,11 @@ func (s *Session) tools(root *tool.Root, readOnly bool, emit func(agent.Event)) 
 			emit(agent.Event{Kind: agent.EventWarning, Text: msg})
 		}})
 	}
+	for _, m := range s.mcp {
+		for _, def := range m.tools {
+			tools = append(tools, mcpTool{server: m, def: def, emit: emit})
+		}
+	}
 	return tools
 }
 
@@ -364,7 +387,7 @@ func (s *Session) load(ctx context.Context, st *store.Store, id string) ([]chat.
 // loadSystem sets the system prompt, reading the instructions files afresh.
 func (s *Session) loadSystem() Reload {
 	if !s.cfg.Instructions.AgentsMD {
-		s.agent.System = DefaultSystemPrompt
+		s.agent.System = DefaultSystemPrompt + s.mcpPrompt()
 		s.instructions = ""
 		return Reload{}
 	}
@@ -377,7 +400,7 @@ func (s *Session) loadSystem() Reload {
 	}
 	ins, warns := instructions.Load(opts)
 	s.instructions = ins.Prompt()
-	s.agent.System = DefaultSystemPrompt + s.instructions
+	s.agent.System = DefaultSystemPrompt + s.instructions + s.mcpPrompt()
 	return Reload{Instructions: ins.Summary(), Warnings: warns}
 }
 
@@ -413,7 +436,8 @@ func (s *Session) Compact(ctx context.Context, focus string) error {
 }
 
 // Reset starts a new conversation in the same workspace, reading the instructions files again so edits
-// to them take effect. The previous conversation stays saved; previous is its ID ("" if it was never
+// to them take effect. MCP servers start afresh, so that nothing they hold from the old conversation is left,
+// and must be granted again. The previous conversation stays saved; previous is its ID ("" if it was never
 // saved).
 func (s *Session) Reset() (previous string, r Reload, err error) {
 	if !s.mu.TryLock() {
@@ -423,9 +447,17 @@ func (s *Session) Reset() (previous string, r Reload, err error) {
 	s.agent.Reset()
 	s.subUsage = provider.Usage{}
 	s.root.ForgetSeen()
+	s.stopMCP()
 	previous = s.recorder.id
 	s.recorder.id = "" // the next message creates a new session
 	return previous, s.loadSystem(), nil
+}
+
+// Close ends the session, stopping its MCP servers. It waits for a running turn.
+func (s *Session) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopMCP()
 }
 
 // ID returns the stored session's ID, for resuming it, or "" if nothing has been saved yet.
