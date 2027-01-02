@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/mogar/harnisch/internal/config"
+	"github.com/mogar/harnisch/internal/paths"
 	"github.com/mogar/harnisch/internal/sandbox"
 	"github.com/mogar/harnisch/internal/store"
 	"github.com/mogar/harnisch/internal/tool"
@@ -28,7 +29,7 @@ func checkWorkspace(root *tool.Root, cfg config.Config, settingsFile string) err
 		return fmt.Errorf("%s can't be the workspace: %s. Start in a project's directory, or name one with -root", ws, why)
 	}
 
-	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) && config.Within(ws, real(home)) {
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) && paths.Within(ws, real(home)) {
 		return refuse("it holds your home directory, so the model could change your shell's files and the harness's own")
 	}
 
@@ -62,12 +63,12 @@ func checkWorkspace(root *tool.Root, cfg config.Config, settingsFile string) err
 		files = append(files, location{"settings", abs})
 	}
 	for _, d := range dirs {
-		if config.Within(real(d.path), ws) {
+		if paths.Within(real(d.path), ws) {
 			return refuse(fmt.Sprintf("it is in %s, where the harness keeps its %s", d.path, d.what))
 		}
 	}
 	for _, l := range append(dirs, files...) {
-		if config.Within(ws, real(l.path)) {
+		if paths.Within(ws, real(l.path)) {
 			return refuse(fmt.Sprintf("it holds the harness's %s, %s, which the model could then change", l.what, l.path))
 		}
 	}

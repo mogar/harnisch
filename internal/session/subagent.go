@@ -150,7 +150,7 @@ func (t subagentTool) run(ctx context.Context, in subagentInput) (string, error)
 	}
 
 	err = sub.Turn(ctx, in.Prompt)
-	s.subUsage = addUsage(s.subUsage, sub.Usage)
+	s.subUsage.Add(sub.Usage)
 	reply := lastReply(sub.Messages)
 	switch {
 	case err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, agent.ErrNotAudited) || reply == ""):

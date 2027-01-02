@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/agent"
 	"github.com/mogar/harnisch/internal/session"
 	"github.com/mogar/harnisch/internal/termsafe"
+	"github.com/mogar/harnisch/internal/text"
 )
 
 // renderer shows the agent's events in the terminal. Events carry text as the model, tools or provider
@@ -104,9 +104,5 @@ func clipJSON(raw json.RawMessage) string {
 	if len(s) <= clipJSONMax {
 		return s
 	}
-	cut := clipJSONMax
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "..."
+	return text.Head(s, clipJSONMax) + "..."
 }

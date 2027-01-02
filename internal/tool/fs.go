@@ -13,9 +13,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
+	"github.com/mogar/harnisch/internal/paths"
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/safefile"
+	"github.com/mogar/harnisch/internal/text"
 	"github.com/mogar/harnisch/internal/tuning"
 )
 
@@ -91,11 +93,7 @@ var _ permissions.Workspace = (*Root)(nil)
 
 // Contains reports whether the absolute, symlink-resolved path is the root or lies beneath it.
 func (r *Root) Contains(path string) bool {
-	rel, err := filepath.Rel(r.dir, path)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return paths.Within(r.dir, path)
 }
 
 // resolveSymlinks resolves symlinks in a clean absolute path whose tail may not exist yet (e.g. a file
@@ -348,12 +346,12 @@ func splitLines(text string) []string {
 	return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 }
 
-// render numbers lines of text starting at line from, up to limit lines (0: no limit), stopping
+// render numbers lines of contents starting at line from, up to limit lines (0: no limit), stopping
 // before the result would exceed budget bytes. It returns the result and the lines shown, from-to;
 // to < from if no whole line could be shown. When the result isn't the whole file it says which lines
 // it holds and how to read on.
-func render(text string, from, limit, budget int) (out string, shownFrom, shownTo int) {
-	lines := splitLines(text)
+func render(contents string, from, limit, budget int) (out string, shownFrom, shownTo int) {
+	lines := splitLines(contents)
 	n := len(lines)
 	if n == 0 {
 		return "(empty file)", 1, 0
@@ -369,12 +367,8 @@ func render(text string, from, limit, budget int) (out string, shownFrom, shownT
 		if b.Len()+len(line) > budget {
 			if i == from {
 				// A single line longer than the budget (e.g. minified code): show its start only.
-				cut := budget
-				for cut > 0 && !utf8.RuneStart(line[cut]) {
-					cut--
-				}
 				return fmt.Sprintf("%s\n\n[line %d is %d bytes and only its start is shown; it can't be edited with "+
-					"find_replace_in_file or overwritten with create_file]", line[:cut], i, len(lines[i-1])), from, from - 1
+					"find_replace_in_file or overwritten with create_file]", text.Head(line, budget), i, len(lines[i-1])), from, from - 1
 			}
 			break
 		}
@@ -437,8 +431,8 @@ const maxFileBytes = 10 << 20
 
 // readFile reads a file for the model to see or edit.
 func readFile(path string) ([]byte, error) {
-	data, err := readRegular(path, maxFileBytes)
-	if errors.Is(err, errTooLarge) {
+	data, err := safefile.Read(path, maxFileBytes)
+	if errors.Is(err, safefile.ErrTooLarge) {
 		return nil, fmt.Errorf("it is over %d MB, the most the file tools can handle; search it with grep, or take the "+
 			"part you need with a command such as sed -n or tail if you have the bash tool", maxFileBytes>>20)
 	}
@@ -964,7 +958,7 @@ func (g Grep) Prepare(input json.RawMessage) (Call, error) {
 			if path == resolvedPath {
 				limit = maxGrepNamedBytes
 			}
-			data, err := readRegular(file, limit)
+			data, err := safefile.Read(file, limit)
 			if err != nil {
 				// "No matches" would be wrong about a file that the call names.
 				if path == resolvedPath {
@@ -1008,11 +1002,7 @@ func shorten(line string) string {
 	if len(line) <= maxGrepLineBytes {
 		return line
 	}
-	cut := maxGrepLineBytes
-	for cut > 0 && !utf8.RuneStart(line[cut]) {
-		cut--
-	}
-	return line[:cut] + " [...]"
+	return text.Head(line, maxGrepLineBytes) + " [...]"
 }
 
 // isBinary reports whether data looks like a binary file: a NUL byte in the first 8 KB, as git and grep

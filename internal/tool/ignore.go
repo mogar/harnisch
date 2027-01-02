@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/mogar/harnisch/internal/paths"
+	"github.com/mogar/harnisch/internal/safefile"
 )
 
 // gitignore decides which paths a search skips, following .gitignore files the way git does: each
@@ -32,8 +35,8 @@ func newGitignore(top string) *gitignore {
 
 // ignored reports whether path, below g.top, is ignored.
 func (g *gitignore) ignored(path string, isDir bool) bool {
-	rel, err := filepath.Rel(g.top, path)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := paths.Rel(g.top, path)
+	if !ok || rel == "." {
 		return false
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
@@ -66,7 +69,7 @@ func (g *gitignore) dirRules(dir string) []ignoreRule {
 }
 
 func readIgnoreFile(path string) []ignoreRule {
-	data, err := readRegular(path, maxGrepFileBytes)
+	data, err := safefile.Read(path, maxGrepFileBytes)
 	if err != nil {
 		return nil
 	}

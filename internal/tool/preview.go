@@ -3,11 +3,11 @@ package tool
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"strings"
-	"syscall"
+
+	"github.com/mogar/harnisch/internal/safefile"
 )
 
 // Previews show the user what a write will change before they approve it (permissions.Access.Preview).
@@ -60,7 +60,7 @@ func (r *Root) previewWrite(path, contents string) string {
 	if !r.hasSeen(path) {
 		return replaces + "which hasn't been read; the write will be refused)\n" + all
 	}
-	data, err := readRegular(path, maxPreviewOld)
+	data, err := safefile.Read(path, maxPreviewOld)
 	if err != nil {
 		return replaces + "which can't be compared: " + err.Error() + ")\n" + all
 	}
@@ -86,42 +86,6 @@ func (r *Root) hasSeen(path string) bool {
 	r.seen.mu.Lock()
 	defer r.seen.mu.Unlock()
 	return r.seen.files[path] != nil
-}
-
-// errTooLarge says that a file is over readRegular's limit.
-var errTooLarge = errors.New("it is too large")
-
-// readRegular reads a regular file of at most limit bytes. The file tools read everything through it: what
-// is at a path is up to the project, and a pipe would block where Ctrl-C can't reach, while a device or a
-// huge (perhaps sparse) file would fill memory.
-func readRegular(path string, limit int64) ([]byte, error) {
-	// Non-blocking, so that opening a FIFO doesn't wait for a writer; regular files ignore it.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case info.IsDir():
-		return nil, errors.New("it is a directory, not a file")
-	case !info.Mode().IsRegular():
-		return nil, errors.New("it isn't a regular file")
-	case info.Size() > limit:
-		return nil, errTooLarge
-	}
-	// The size isn't the last word: the file may be growing, and those in /proc claim to be empty.
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, errTooLarge
-	}
-	return data, nil
 }
 
 // diffLines shows the change from old to new as one block: everything between the first and the last line

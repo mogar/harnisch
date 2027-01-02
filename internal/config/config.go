@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/mogar/harnisch/internal/paths"
 )
 
 // FileName is the name of the settings file in the harnisch config directory.
@@ -307,7 +309,7 @@ func (s MCPServer) problems(name string) []string {
 	for _, m := range s.Mounts {
 		if !filepath.IsAbs(m) {
 			bad("mount %q must be an absolute path", m)
-		} else if home, err := os.UserHomeDir(); err == nil && Within(filepath.Clean(m), home) {
+		} else if home, err := os.UserHomeDir(); err == nil && paths.Within(filepath.Clean(m), home) {
 			bad("mount %q would show the server your home directory; name just what it needs", m)
 		}
 	}
@@ -329,12 +331,6 @@ func (s MCPServer) problems(name string) []string {
 		bad("timeout_seconds (%d) must be between 0 and %d", s.TimeoutSeconds, MaxMCPTimeoutSeconds)
 	}
 	return out
-}
-
-// Within reports whether path is dir or lies below it. Both must be absolute and clean.
-func Within(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
-	return err == nil && filepath.IsLocal(rel)
 }
 
 // envName matches the name of an environment variable.

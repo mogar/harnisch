@@ -83,6 +83,14 @@ type Usage struct {
 	CacheWriteTokens int
 }
 
+// Add adds v to u.
+func (u *Usage) Add(v Usage) {
+	u.InputTokens += v.InputTokens
+	u.OutputTokens += v.OutputTokens
+	u.CacheReadTokens += v.CacheReadTokens
+	u.CacheWriteTokens += v.CacheWriteTokens
+}
+
 type Event struct {
 	Kind  EventKind
 	Text  string     // EventTextDelta, EventThinkingDelta, EventWarning; EventDone: optional detail (e.g. refusal reason)

@@ -295,10 +295,7 @@ func (a *Agent) stream(ctx context.Context, specs []provider.ToolSpec) (chat.Mes
 			msg.Blocks = append(msg.Blocks, ev.Block)
 		case provider.EventUsage:
 			usage = ev.Usage
-			a.Usage.InputTokens += ev.Usage.InputTokens
-			a.Usage.OutputTokens += ev.Usage.OutputTokens
-			a.Usage.CacheReadTokens += ev.Usage.CacheReadTokens
-			a.Usage.CacheWriteTokens += ev.Usage.CacheWriteTokens
+			a.Usage.Add(*ev.Usage)
 		case provider.EventDone:
 			stop = streamStop{reason: ev.Stop, detail: ev.Text}
 			if ev.Model != "" {

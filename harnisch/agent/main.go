@@ -253,15 +253,8 @@ func run() error {
 			continue
 		}
 
-		// Drop a Ctrl-C that arrived while no turn was running (only possible
-		// when stdin isn't a terminal) so it doesn't cancel this turn.
-		select {
-		case <-sigCh:
-		default:
-		}
-
 		// Fresh context on each turn
-		turnCtx, cancel := context.WithCancel(context.Background())
+		turnCtx, cancel := interruptible(sigCh, os.Stdout)
 		turnMu.Lock()
 		cancelTurn = cancel
 		turnMu.Unlock()
@@ -270,23 +263,11 @@ func run() error {
 			break
 		}
 
-		// Watcher to convert signal into a context cancellation
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-sigCh:
-				fmt.Print("\n[interrupted]\n")
-				cancel()
-			case <-done:
-			}
-		}()
-
 		err = sess.Send(turnCtx, line)
-		close(done)
+		cancel()
 		turnMu.Lock()
 		cancelTurn = nil
 		turnMu.Unlock()
-		cancel() // always call cancel to avoid context leaks
 
 		if errors.Is(err, permissions.ErrInterrupted) {
 			fmt.Println("[interrupted]") // the prompt already ended its line

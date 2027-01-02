@@ -118,17 +118,13 @@ func baseArgs(network bool) []string {
 // Args returns the bwrap arguments that run script with bash in dir, which must be inside the
 // workspace, with the paths in prot read-only and those in hidden covered up. Mount order matters: later
 // mounts go on top of earlier ones, so the workspace is bound after /tmp and /home in case it lies under
-// them, its protected paths after it, and the hidden paths last, since a protected directory can hold one.
+// them.
 func (c Config) Args(prot Protected, hidden []Hidden, dir, script string) []string {
 	args := baseArgs(c.Network)
 	args = append(args,
 		"--bind", c.HomeDir, Home,
-		"--bind", c.Workspace, c.Workspace,
 	)
-	for _, p := range prot.Mounts() {
-		args = append(args, "--ro-bind", p, p)
-	}
-	args = append(args, hideArgs(hidden)...)
+	args = append(args, writableArgs(c.Workspace, prot, hidden)...)
 	args = append(args, "--chdir", dir)
 	args = append(args, envArgs...)
 	return append(args, "--", "/bin/bash", "-c", script)
@@ -142,6 +138,17 @@ var envArgs = []string{
 	"--setenv", "LANG", "C.UTF-8",
 	"--setenv", "TERM", "dumb",
 	"--setenv", "NO_COLOR", "1",
+}
+
+// writableArgs returns the arguments that make the host directory dir writable at its real path, apart from
+// the paths in prot, which are read-only, and those in hidden, which are covered up. The hidden paths come
+// last because a protected directory can hold one.
+func writableArgs(dir string, prot Protected, hidden []Hidden) []string {
+	args := []string{"--bind", dir, dir}
+	for _, p := range prot.Mounts() {
+		args = append(args, "--ro-bind", p, p)
+	}
+	return append(args, hideArgs(hidden)...)
 }
 
 // hideArgs returns the arguments that cover up hidden.
@@ -159,36 +166,48 @@ func hideArgs(hidden []Hidden) []string {
 	return args
 }
 
-// Command builds the command that runs script in dir inside the sandbox. prot is a fresh Scan. Its stdin
-// is empty. When ctx is cancelled the whole container is killed.
-func (c Config) Command(ctx context.Context, prot Protected, dir, script string) (*exec.Cmd, error) {
-	bwrap := c.Bwrap
+// killDelay is how long to wait for a sandbox's output to end once it has exited or been killed, in case
+// something outside it still holds the pipes.
+const killDelay = 2 * time.Second
+
+// bwrapCommand returns a command that runs bwrap, for the caller to add arguments to. Every sandbox is
+// started through it, so that what keeps the harness's own secrets and terminal out of reach is set up once.
+// bwrap is the path to it, or "" to look it up in PATH; homeDir is the host directory that will be mounted
+// at Home, which is created if missing. Cancelling ctx kills the sandbox.
+func bwrapCommand(ctx context.Context, bwrap, homeDir string) (*exec.Cmd, error) {
 	if bwrap == "" {
 		var err error
 		if bwrap, err = exec.LookPath("bwrap"); err != nil {
 			return nil, errors.New("bubblewrap (bwrap) is not installed")
 		}
 	}
-	if err := os.MkdirAll(c.HomeDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating sandbox home: %w", err)
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating the sandbox's home: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, bwrap)
+	// --clearenv clears the program's environment, not bwrap's own. Part of bwrap stays in the sandbox as
+	// process 1, where the program can read its /proc/1/environ, so it must not get the harness's API keys.
+	cmd.Env = []string{}
+	// Own process group, so a Ctrl-C at the terminal reaches only the harness, which decides what to stop.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = killDelay
+	return cmd, nil
+}
+
+// Command builds the command that runs script in dir inside the sandbox. prot is a fresh Scan. Its stdin
+// is empty. When ctx is cancelled the whole container is killed.
+func (c Config) Command(ctx context.Context, prot Protected, dir, script string) (*exec.Cmd, error) {
+	cmd, err := bwrapCommand(ctx, c.Bwrap, c.HomeDir)
+	if err != nil {
+		return nil, err
 	}
 	var hidden []Hidden
 	if c.HideSecrets {
-		var err error
 		if hidden, err = c.secrets(); err != nil {
 			return nil, err
 		}
 	}
-	cmd := exec.CommandContext(ctx, bwrap, c.Args(prot, hidden, dir, script)...)
-	// --clearenv clears the command's environment, not bwrap's own. Part of bwrap stays in the sandbox as
-	// process 1, where the command can read its /proc/1/environ, so it must not get the harness's API keys.
-	cmd.Env = []string{}
-	// Own process group, so a Ctrl-C at the terminal reaches the harness (which cancels ctx) rather than
-	// the command directly.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
-	// If something still holds the output pipes after bwrap dies, don't wait on it forever.
-	cmd.WaitDelay = 2 * time.Second
+	cmd.Args = append(cmd.Args, c.Args(prot, hidden, dir, script)...)
 	return cmd, nil
 }
 

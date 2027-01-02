@@ -2,8 +2,8 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -74,15 +73,11 @@ func (s Server) options() ([]string, error) {
 	dir := Home
 	if s.WriteDir != "" {
 		dir = s.WriteDir
-		args = append(args, "--bind", dir, dir)
-		for _, p := range s.Scan().Mounts() {
-			args = append(args, "--ro-bind", p, p)
-		}
 		hidden, err := s.workspace().secrets()
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, hideArgs(hidden)...)
+		args = append(args, writableArgs(dir, s.Scan(), hidden)...)
 	}
 	names := make([]string, 0, len(s.Env))
 	for name := range s.Env {
@@ -110,15 +105,9 @@ type Process struct {
 // Start starts the server. It outlives any one request, so there is no context: Close stops it, and the
 // kernel does if the harness dies.
 func (s Server) Start() (*Process, error) {
-	bwrap := s.Bwrap
-	if bwrap == "" {
-		var err error
-		if bwrap, err = exec.LookPath("bwrap"); err != nil {
-			return nil, errors.New("bubblewrap (bwrap) is not installed")
-		}
-	}
-	if err := os.MkdirAll(s.HomeDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating the server's home: %w", err)
+	cmd, err := bwrapCommand(context.Background(), s.Bwrap, s.HomeDir)
+	if err != nil {
+		return nil, err
 	}
 	opts, err := s.options()
 	if err != nil {
@@ -152,14 +141,11 @@ func (s Server) Start() (*Process, error) {
 
 	// bwrap reads its options from a pipe (fd 3): any user of this machine can read a command line, and
 	// the environment set here may hold credentials.
-	cmd := exec.Command(bwrap, append([]string{"--args", "3", "--", s.Command}, s.Args...)...)
+	cmd.Args = append(cmd.Args, "--args", "3", "--", s.Command)
+	cmd.Args = append(cmd.Args, s.Args...)
 	cmd.ExtraFiles = []*os.File{optR}
-	cmd.Env = []string{}
 	p := &Process{Stdin: inW, Stdout: outR, cmd: cmd, stderr: &tail{}, done: make(chan struct{})}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, p.stderr
-	// Own process group, so a Ctrl-C at the terminal doesn't reach the server.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = stopGrace
 	if err := cmd.Start(); err != nil {
 		closeAll(files)
 		return nil, err

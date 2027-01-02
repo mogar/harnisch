@@ -163,7 +163,7 @@ func TestDirectoryIsRefused(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root.Dir(), FileName), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	expectSkipped(t, root, "regular file")
+	expectSkipped(t, root, "is a directory")
 }
 
 // Opening a FIFO for reading blocks until a writer appears; Load must not hang on one.
@@ -211,10 +211,10 @@ func TestLongFileIsTruncatedAtALine(t *testing.T) {
 }
 
 func TestCutKeepsWholeCharacters(t *testing.T) {
-	data := []byte(strings.Repeat("é", 10)) // 2 bytes each, no newlines
+	data := strings.Repeat("é", 10) // 2 bytes each, no newlines
 	for limit := 1; limit < len(data); limit++ {
 		got := cut(data, limit)
-		if len(got) > limit || !utf8.Valid(got) {
+		if len(got) != limit/2*2 || !utf8.ValidString(got) {
 			t.Errorf("cut(_, %d) = %q", limit, got)
 		}
 	}

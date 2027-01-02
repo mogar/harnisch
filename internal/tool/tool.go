@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"sort"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/text"
 	"github.com/mogar/harnisch/internal/tuning"
 )
 
@@ -108,9 +108,6 @@ func Truncate(result string, limit int) string {
 	if len(result) <= limit {
 		return result
 	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(result[cut]) {
-		cut--
-	}
-	return result[:cut] + fmt.Sprintf("\n\n[truncated %d bytes. Showing %d.]", len(result), cut)
+	shown := text.Head(result, limit)
+	return shown + fmt.Sprintf("\n\n[truncated %d bytes. Showing %d.]", len(result), len(shown))
 }

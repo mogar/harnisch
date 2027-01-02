@@ -17,15 +17,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"unicode/utf8"
 
+	"github.com/mogar/harnisch/internal/paths"
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/safefile"
+	"github.com/mogar/harnisch/internal/text"
 	"github.com/mogar/harnisch/internal/tuning"
 )
 
@@ -140,35 +140,17 @@ func workspaceFile(ws permissions.Workspace) (string, error) {
 	return real, nil
 }
 
-// readFile reads at most limit bytes of a regular text file.
+// readFile reads a regular text file, cutting it if it is longer than limit bytes.
 func readFile(path string, limit int) (Source, error) {
-	// Non-blocking, so opening a FIFO doesn't wait for a writer; it has no effect on a regular file.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return Source{}, err
-	}
-	defer f.Close()
-	// Checked on the open file, so it is the file that is read; a FIFO or device could block or never end.
-	info, err := f.Stat()
-	if err != nil {
-		return Source{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return Source{}, errors.New("it isn't a regular file")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	data, err := safefile.ReadStart(path, int64(limit)+1) // one more, to see if there is more
 	if err != nil {
 		return Source{}, err
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		return Source{}, errors.New("it isn't a text file")
 	}
-	src := Source{}
-	if len(data) > limit {
-		src.Truncated = true
-		data = cut(data, limit)
-	}
-	src.Text = strings.ToValidUTF8(string(data), "\uFFFD")
+	src := Source{Text: cut(string(data), limit), Truncated: len(data) > limit}
+	src.Text = strings.ToValidUTF8(src.Text, "\uFFFD")
 	src.Lines = strings.Count(src.Text, "\n")
 	if src.Text != "" && !strings.HasSuffix(src.Text, "\n") {
 		src.Lines++
@@ -176,22 +158,16 @@ func readFile(path string, limit int) (Source, error) {
 	return src, nil
 }
 
-// cut shortens data to at most limit bytes, at the end of a line if there is one in the second half,
+// cut shortens s to at most limit bytes, at the end of a line if there is one in the second half,
 // otherwise on a character boundary.
-func cut(data []byte, limit int) []byte {
-	data = data[:limit]
-	if i := bytes.LastIndexByte(data, '\n'); i >= limit/2 {
-		return data[:i+1]
+func cut(s string, limit int) string {
+	if len(s) <= limit {
+		return s
 	}
-	for len(data) > 0 && !utf8.RuneStart(data[len(data)-1]) {
-		data = data[:len(data)-1]
+	if i := strings.LastIndexByte(s[:limit], '\n'); i >= limit/2 {
+		return s[:i+1]
 	}
-	if len(data) > 0 { // drop a final character that may be incomplete
-		if r, _ := utf8.DecodeLastRune(data); r == utf8.RuneError {
-			data = data[:len(data)-1]
-		}
-	}
-	return data
+	return text.Head(s, limit)
 }
 
 // tildePath abbreviates the home directory to ~, for display.
@@ -200,7 +176,7 @@ func tildePath(path string) string {
 	if err != nil || home == "" {
 		return path
 	}
-	if rel, err := filepath.Rel(home, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if rel, ok := paths.Rel(home, path); ok {
 		return filepath.Join("~", rel)
 	}
 	return path

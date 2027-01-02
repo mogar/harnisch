@@ -496,16 +496,9 @@ func (s *Session) ID() string {
 func (s *Session) Usage() provider.Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return addUsage(s.agent.Usage, s.subUsage)
-}
-
-func addUsage(a, b provider.Usage) provider.Usage {
-	return provider.Usage{
-		InputTokens:      a.InputTokens + b.InputTokens,
-		OutputTokens:     a.OutputTokens + b.OutputTokens,
-		CacheReadTokens:  a.CacheReadTokens + b.CacheReadTokens,
-		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
-	}
+	total := s.agent.Usage
+	total.Add(s.subUsage)
+	return total
 }
 
 // ContextUse returns how full the model's context window is.

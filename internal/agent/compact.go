@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/provider"
+	"github.com/mogar/harnisch/internal/text"
 	"github.com/mogar/harnisch/internal/tuning"
 )
 
@@ -324,20 +324,17 @@ func (a *Agent) complete(ctx context.Context, req provider.Request) (string, err
 	if err != nil {
 		return "", err
 	}
-	var text strings.Builder
+	var answer strings.Builder
 	var stop provider.StopReason
 	for ev := range events {
 		switch ev.Kind {
 		case provider.EventBlock:
 			if t, ok := ev.Block.(chat.Text); ok {
-				text.WriteString(t.Text)
+				answer.WriteString(t.Text)
 			}
 		case provider.EventUsage:
 			u := *ev.Usage
-			a.Usage.InputTokens += u.InputTokens
-			a.Usage.OutputTokens += u.OutputTokens
-			a.Usage.CacheReadTokens += u.CacheReadTokens
-			a.Usage.CacheWriteTokens += u.CacheWriteTokens
+			a.Usage.Add(u)
 			a.pendingUsage = append(a.pendingUsage, UsageRecord{Provider: a.Provider.Name(), Model: a.Provider.Model(), Usage: u})
 			a.meter.observe(reqBytes, u)
 		case provider.EventDone:
@@ -357,7 +354,7 @@ func (a *Agent) complete(ctx context.Context, req provider.Request) (string, err
 	case stop == provider.StopRefusal:
 		return "", errors.New("the model declined to write a summary")
 	}
-	s := strings.TrimSpace(text.String())
+	s := strings.TrimSpace(answer.String())
 	if s == "" {
 		return "", errors.New("the summary was empty")
 	}
@@ -377,7 +374,7 @@ func transcript(prevSummary string, msgs []chat.Message, budget int) string {
 	const note = "\n[... part of the conversation was left out here ...]\n\n"
 	head := max(budget/4, 0)
 	tail := max(budget-head-len(note), 0)
-	return clip(s, head) + note + clipStart(s, tail)
+	return clip(s, head) + note + text.Tail(s, tail)
 }
 
 // render writes a conversation as text, clipping tool results and inputs to the given sizes.
@@ -418,24 +415,7 @@ func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	note := fmt.Sprintf(" [... %d more bytes]", len(s)-n)
-	cut := n
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + note
-}
-
-// clipStart returns the last n bytes of s, starting at a character boundary.
-func clipStart(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	cut := len(s) - n
-	for cut < len(s) && !utf8.RuneStart(s[cut]) {
-		cut++
-	}
-	return s[cut:]
+	return text.Head(s, n) + fmt.Sprintf(" [... %d more bytes]", len(s)-n)
 }
 
 func compactJSON(raw []byte) string {

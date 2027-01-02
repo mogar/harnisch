@@ -20,7 +20,7 @@ func render(events ...agent.Event) string {
 	return out.String()
 }
 
-func text(s string) agent.Event { return agent.Event{Kind: agent.EventText, Text: s} }
+func textEvent(s string) agent.Event { return agent.Event{Kind: agent.EventText, Text: s} }
 
 func call(name, input string) chat.ToolUse {
 	return chat.ToolUse{ID: "c1", Name: name, Input: json.RawMessage(input)}
@@ -29,14 +29,14 @@ func call(name, input string) chat.ToolUse {
 func TestRenderTurn(t *testing.T) {
 	c := call("read_file", `{ "path": "a.go" }`)
 	got := render(
-		text("Let me "), text("look."),
+		textEvent("Let me "), textEvent("look."),
 		agent.Event{Kind: agent.EventThinking, Text: "not shown"},
 		agent.Event{Kind: agent.EventToolCall, Call: c},
 		agent.Event{Kind: agent.EventToolResult, Call: c, Result: chat.ToolResult{Content: "1: package main"}},
 		agent.Event{Kind: agent.EventToolCall, Call: call("bash", `{"command":"rm -rf /"}`)},
 		agent.Event{Kind: agent.EventToolResult, Denied: true},
 		agent.Event{Kind: agent.EventContext, Text: "removed the output of 1 earlier tool call(s) to make room"},
-		text("Done.\n"),
+		textEvent("Done.\n"),
 		agent.Event{Kind: agent.EventWarning, Text: "careful"},
 	)
 	want := "Let me look.\n" + // a bracketed line starts on a line of its own...
@@ -55,7 +55,7 @@ func TestRenderTurn(t *testing.T) {
 // the clipboard, so nothing reaches the terminal raw.
 func TestRenderEscapes(t *testing.T) {
 	got := render(
-		text("hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"),
+		textEvent("hi \x1b]52;c;cGF5bG9hZA==\x07 there\n"),
 		agent.Event{Kind: agent.EventWarning, Text: "careful\x1b[2J"},
 		agent.Event{Kind: agent.EventContext, Text: "could not summarize: \x1b[31mred"},
 		agent.Event{Kind: agent.EventToolCall, Call: call("evil\u202e", `{"path":"a\u200b.go"}`)},
@@ -91,11 +91,11 @@ func TestRenderSubagent(t *testing.T) {
 	inner := call("read_file", `{"path":"a.go"}`)
 	sub := func(e agent.Event) agent.Event { e.Agent = "find it"; return e }
 	got := render(
-		text("Delegating."),
+		textEvent("Delegating."),
 		agent.Event{Kind: agent.EventToolCall, Call: start},
 		sub(agent.Event{Kind: agent.EventToolCall, Call: inner}),
 		sub(agent.Event{Kind: agent.EventToolResult, Call: inner, Denied: true}),
-		sub(text("I could not read it.")),
+		sub(textEvent("I could not read it.")),
 		sub(agent.Event{Kind: agent.EventWarning, Text: "slow"}),
 		agent.Event{Kind: agent.EventToolResult, Call: start, Result: chat.ToolResult{Content: "I could not read it."}},
 		agent.Event{Kind: agent.EventToolCall, Call: start},

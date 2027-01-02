@@ -18,6 +18,7 @@ import (
 	"github.com/mogar/harnisch/internal/agent"
 	"github.com/mogar/harnisch/internal/config"
 	"github.com/mogar/harnisch/internal/mcp"
+	"github.com/mogar/harnisch/internal/paths"
 	"github.com/mogar/harnisch/internal/permissions"
 	"github.com/mogar/harnisch/internal/sandbox"
 	"github.com/mogar/harnisch/internal/store"
@@ -95,7 +96,7 @@ func launchFor(name string, c config.MCPServer, workspace string) (sandbox.Serve
 	fail := func(format string, args ...any) (sandbox.Server, error) {
 		return sandbox.Server{}, fmt.Errorf(format, args...)
 	}
-	overlaps := func(a, b string) bool { return config.Within(a, b) || config.Within(b, a) }
+	overlaps := func(a, b string) bool { return paths.Within(a, b) || paths.Within(b, a) }
 
 	home, err := sandbox.ServerHomeFor(workspace, name)
 	if err != nil {
@@ -108,7 +109,7 @@ func launchFor(name string, c config.MCPServer, workspace string) (sandbox.Serve
 	// The sandbox shows all of these, so a workspace in one would be shown too.
 	visible := []string{"/usr", "/opt"}
 	for _, dir := range visible {
-		if config.Within(dir, workspace) {
+		if paths.Within(dir, workspace) {
 			return fail("the workspace is in %s, which the server would see all of", dir)
 		}
 	}
@@ -128,7 +129,7 @@ func launchFor(name string, c config.MCPServer, workspace string) (sandbox.Serve
 		launch.Mounts = append(launch.Mounts, real)
 		visible = append(visible, real)
 	}
-	if !slices.ContainsFunc(visible, func(dir string) bool { return config.Within(dir, launch.Command) }) {
+	if !slices.ContainsFunc(visible, func(dir string) bool { return paths.Within(dir, launch.Command) }) {
 		return fail("the server can't see its own program, %s; add the directory it is installed in to mounts", launch.Command)
 	}
 

@@ -41,6 +41,9 @@ go build -o bin/agent ./harnisch/agent
 - `internal/provider/`: the provider interface, with `ollama/`, `openai/` (any server with an
   OpenAI-compatible API, such as Loom) and `anthropic/` behind it. Only `provider/anthropic` may import
   the Anthropic SDK.
+- `internal/paths/`, `internal/text/` and `internal/safefile/`: whether a path lies inside a directory,
+  cutting text at a character boundary, and reading a file from the workspace, which may turn out to be a
+  pipe or huge. Use these rather than writing any of them again, or `os.ReadFile` on a workspace file.
 - `internal/store/`: SQLite sessions, usage, audit log and grants.
 - `internal/config/`: the user's settings file. A new setting goes in its struct (with a `comment`
   tag, which `-show-config` prints), in `Default`, in `Validate` if it can be wrong, and, if it has a
@@ -56,6 +59,8 @@ Breaking any of these is a security bug, even if every test passes.
   makes goes through the same engine and audit log. A subagent never gets a tool the main agent lacks.
 - The permission decision is written to the audit log before the tool runs; if the write fails, the
   tool doesn't run.
+- Anything sandboxed is started through `bwrapCommand` in `internal/sandbox`, which keeps the harness's
+  environment, and so its API keys, from it.
 - Commands never run outside the sandbox. If bubblewrap doesn't work, the bash tool is disabled.
 - MCP servers never run outside the sandbox, and a start is in the audit log before it happens. Nothing a
   server says about itself reaches the model until the user has approved exactly that text. Its claims about

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mogar/harnisch/internal/paths"
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/safefile"
 )
 
 // Protected records the workspace's protected paths (see permissions.ProtectedReason) at one moment.
@@ -92,7 +94,7 @@ func (c Config) protect(p *Protected, path string) {
 func (c Config) protectParts(p *Protected, dir string) {
 	dirs := []string{dir}
 	if common := pointer(filepath.Join(dir, "commondir"), ""); common != "" {
-		if real, err := filepath.EvalSymlinks(common); err == nil && (real == c.Workspace || c.inside(real)) {
+		if real, err := filepath.EvalSymlinks(common); err == nil && paths.Within(c.Workspace, real) {
 			dirs = append(dirs, real)
 		}
 	}
@@ -122,11 +124,7 @@ func (c Config) addGitDir(p *Protected, dir string) {
 // pointer reads a small file holding prefix and a path, and returns the path, made absolute relative to
 // the file's directory, or "" if the file isn't one.
 func pointer(file, prefix string) string {
-	info, err := os.Stat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
-		return ""
-	}
-	data, err := os.ReadFile(file)
+	data, err := safefile.Read(file, 8192)
 	if err != nil {
 		return ""
 	}
@@ -143,8 +141,7 @@ func pointer(file, prefix string) string {
 
 // inside reports whether path is strictly below the workspace.
 func (c Config) inside(path string) bool {
-	rel, err := filepath.Rel(c.Workspace, path)
-	return err == nil && rel != "." && filepath.IsLocal(rel)
+	return path != c.Workspace && paths.Within(c.Workspace, path)
 }
 
 func (p *Protected) add(path string) {

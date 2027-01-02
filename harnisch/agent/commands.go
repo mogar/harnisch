@@ -157,22 +157,8 @@ func (r *repl) usage(string) error {
 
 // compact summarizes the conversation so far, keeping the latest messages. Ctrl-C cancels it.
 func (r *repl) compact(focus string) error {
-	select { // drop a Ctrl-C that arrived while nothing was running
-	case <-r.sigCh:
-	default:
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := interruptible(r.sigCh, r.out)
 	defer cancel()
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-r.sigCh:
-			fmt.Fprint(r.out, "\n[interrupted]\n")
-			cancel()
-		case <-done:
-		}
-	}()
 	return r.sess.Compact(ctx, focus) // its progress is shown through the session's events
 }
 
