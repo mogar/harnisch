@@ -85,7 +85,6 @@ type Info struct {
 	SavedGrants     int  // permission grants remembered for this workspace
 	Approvals       bool // a prompter can ask the user to approve calls
 	MCP             []MCPStatus
-	Subagents       bool     // the model can hand tasks to subagents
 	Warnings        []string // problems that don't stop the session, worded for the user
 }
 
@@ -320,7 +319,6 @@ func (s *Session) newTools(ctx context.Context) (*tool.Registry, error) {
 	tools := s.tools(s.root, false, s.emit)
 	if s.cfg.Subagents.Enabled {
 		tools = append(tools, subagentTool{s: s})
-		s.info.Subagents = true
 	}
 	return newRegistry(tools)
 }

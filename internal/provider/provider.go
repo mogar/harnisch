@@ -9,14 +9,8 @@ import (
 	"github.com/mogar/harnisch/internal/chat"
 )
 
-// Capabilities lets the loop know what the provider is capable of.
+// Capabilities tells the loop what it must know about the model to build requests for it.
 type Capabilities struct {
-	Thinking          bool   // Whether the provider can return Thinking blocks.
-	ToolUse           bool   // Whether the provider can return ToolUse blocks.
-	ParallelToolCalls bool   // Whether the provider can handle multiple tool calls in parallel.
-	PromptCaching     bool   // Whether the provider can cache prompts and results for repeated calls.
-	EditFormat        string // The format the provider expects for edits. Empty if edits are not supported.
-	Images            bool   // Whether the provider can generate images.
 	// MaxInputTokens is the most tokens a request (system prompt, tools and messages) may hold, with
 	// room left for the response; 0 if unknown.
 	MaxInputTokens int

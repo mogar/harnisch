@@ -89,11 +89,12 @@ func TestRoundTripAcrossReopen(t *testing.T) {
 	if sess.Title != "Fix the grep bug please" || sess.Messages != 4 || sess.ProjectRoot != "/work/harnisch" {
 		t.Errorf("session = %+v", sess)
 	}
-	if sess.CreatedAt.IsZero() || sess.UpdatedAt.Before(sess.CreatedAt) {
-		t.Errorf("timestamps = %v, %v", sess.CreatedAt, sess.UpdatedAt)
+	if sess.UpdatedAt.IsZero() {
+		t.Error("session has no update time")
 	}
-	u, err := s2.TotalUsage(ctx, id)
-	if err != nil {
+	var u Usage
+	if err := s2.db.QueryRow(`SELECT SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens)
+		FROM usage WHERE session_id = ?`, id).Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
 		t.Fatal(err)
 	}
 	if u.InputTokens != 13 || u.OutputTokens != 7 || u.CacheReadTokens != 100 || u.CacheWriteTokens != 7 {
@@ -251,7 +252,7 @@ func TestGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].Tool != "create" || got[1].Tool != "edit" || got[0].CreatedAt.IsZero() {
+	if len(got) != 2 || got[0].Tool != "create" || got[1].Tool != "edit" {
 		t.Errorf("Grants = %+v", got)
 	}
 
@@ -346,8 +347,7 @@ func TestOpenPathWithURICharacters(t *testing.T) {
 	}
 }
 
-// A subagent's session belongs to its parent: it is left out of List, so -continue never resumes it,
-// and Children finds it.
+// A subagent's session belongs to its parent: it is left out of List, so -continue never resumes it.
 func TestChildSessions(t *testing.T) {
 	s, _ := openTemp(t)
 	parent, err := s.Create(ctx, "/w")
@@ -369,10 +369,6 @@ func TestChildSessions(t *testing.T) {
 	got, err := s.Get(ctx, child)
 	if err != nil || got.ParentID != parent || got.ParentToolUseID != "call_1" || got.ProjectRoot != "/w" || got.Messages != 1 {
 		t.Errorf("Get(child) = %+v, %v", got, err)
-	}
-	kids, err := s.Children(ctx, parent)
-	if err != nil || len(kids) != 1 || kids[0].ID != child {
-		t.Errorf("Children = %+v, %v", kids, err)
 	}
 	if _, err := s.CreateChild(ctx, "missing", "call_2"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("child of a missing session: %v", err)

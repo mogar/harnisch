@@ -48,13 +48,7 @@ func (c *Client) Model() string {
 
 func (c *Client) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
-		Thinking:          true,
-		ToolUse:           true,
-		ParallelToolCalls: false,
-		PromptCaching:     false,
-		EditFormat:        "whole_file", // small models can struggle with exact-match replacement
-		Images:            false,
-		MaxInputTokens:    c.maxInput(),
+		MaxInputTokens: c.maxInput(),
 		// Earlier thinking is sent back to the server, and whether the model's chat template uses it
 		// varies; dropping it saves room either way.
 		CurrentThinkingOnly: true,

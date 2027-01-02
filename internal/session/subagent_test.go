@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/mogar/harnisch/internal/agent"
 	"github.com/mogar/harnisch/internal/chat"
 	"github.com/mogar/harnisch/internal/permissions"
+	"github.com/mogar/harnisch/internal/store"
 )
 
 // wireRequest is the part of an Ollama chat request the tests look at.
@@ -180,12 +182,14 @@ func TestSubagentExplores(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("PROJECT RULE\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	st := openStore(t)
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
 	var events recordEvents
 	s := start(t, Options{Config: cfg, Workspace: ws, Store: st, Events: events.add})
-	if !s.Info().Subagents {
-		t.Error("Info().Subagents is false with subagents on")
-	}
 	if err := s.Send(context.Background(), "What's the answer?"); err != nil {
 		t.Fatal(err)
 	}
@@ -225,11 +229,20 @@ func TestSubagentExplores(t *testing.T) {
 	// Its conversation is saved as a session of its own, linked to the call that started it; its tool
 	// calls are audited in it.
 	ctx := context.Background()
-	kids, err := st.Children(ctx, s.ID())
-	if err != nil || len(kids) != 1 {
-		t.Fatalf("children = %+v, %v", kids, err)
+	db, err := sql.Open("sqlite3", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	child := kids[0]
+	defer db.Close()
+	var children, input int
+	var childID string
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(id), '') FROM sessions WHERE parent_id = ?`, s.ID()).Scan(&children, &childID); err != nil || children != 1 {
+		t.Fatalf("%d child sessions, %v; want 1", children, err)
+	}
+	child, err := st.Get(ctx, childID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if child.ParentToolUseID != tc[0].Call.ID || child.Messages != 4 {
 		t.Errorf("child session = %+v, want 4 messages from call %s", child, tc[0].Call.ID)
 	}
@@ -247,8 +260,8 @@ func TestSubagentExplores(t *testing.T) {
 	if len(audit) != 2 || bySession[SubagentTool] != s.ID() || bySession["read_file"] != child.ID {
 		t.Errorf("audit = %+v", audit)
 	}
-	if u, _ := st.TotalUsage(ctx, child.ID); u.InputTokens != 20 {
-		t.Errorf("child's saved usage = %+v", u)
+	if err := db.QueryRow(`SELECT SUM(input_tokens) FROM usage WHERE session_id = ?`, child.ID).Scan(&input); err != nil || input != 20 {
+		t.Errorf("child's saved usage = %d input tokens, %v; want 20", input, err)
 	}
 
 	// -continue picks up the main conversation, and the subagent's can't be resumed on its own.
@@ -341,7 +354,7 @@ func TestSubagentsCanBeTurnedOff(t *testing.T) {
 	if err := s.Send(context.Background(), "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if s.Info().Subagents || slices.Contains(sc.request(0).toolNames(), SubagentTool) {
+	if slices.Contains(sc.request(0).toolNames(), SubagentTool) {
 		t.Errorf("subagent tool offered although off: %v", sc.request(0).toolNames())
 	}
 }

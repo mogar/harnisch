@@ -226,7 +226,6 @@ type Session struct {
 	ParentToolUseID string
 	Title           string
 	Messages        int
-	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
 
@@ -362,17 +361,6 @@ func (s *Store) Messages(ctx context.Context, sessionID string) ([]chat.Message,
 	return msgs, rows.Err()
 }
 
-// TotalUsage sums a session's token usage.
-func (s *Store) TotalUsage(ctx context.Context, sessionID string) (Usage, error) {
-	var u Usage
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
-		FROM usage WHERE session_id = ?`, sessionID).
-		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
-	return u, err
-}
-
 // Get returns one session's summary.
 func (s *Store) Get(ctx context.Context, sessionID string) (Session, error) {
 	sessions, err := s.query(ctx, `WHERE s.id = ?`, sessionID)
@@ -386,7 +374,7 @@ func (s *Store) Get(ctx context.Context, sessionID string) (Session, error) {
 }
 
 // List returns a project's top-level sessions, most recently updated first. Subagents' sessions are
-// left out; Children lists them.
+// left out.
 func (s *Store) List(ctx context.Context, projectRoot string, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = 20
@@ -395,14 +383,9 @@ func (s *Store) List(ctx context.Context, projectRoot string, limit int) ([]Sess
 		ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`, projectRoot, limit)
 }
 
-// Children returns the sessions of the subagents a session started, in the order they started.
-func (s *Store) Children(ctx context.Context, parentID string) ([]Session, error) {
-	return s.query(ctx, `WHERE s.parent_id = ? ORDER BY s.created_at, s.rowid`, parentID)
-}
-
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.project_root, COALESCE(s.parent_id, ''), s.parent_tool_use_id, s.title, s.created_at, s.updated_at,
+		SELECT s.id, s.project_root, COALESCE(s.parent_id, ''), s.parent_tool_use_id, s.title, s.updated_at,
 		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
 		FROM sessions s `+where, args...)
 	if err != nil {
@@ -412,11 +395,10 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Session
 	var out []Session
 	for rows.Next() {
 		var ss Session
-		var created, updated string
-		if err := rows.Scan(&ss.ID, &ss.ProjectRoot, &ss.ParentID, &ss.ParentToolUseID, &ss.Title, &created, &updated, &ss.Messages); err != nil {
+		var updated string
+		if err := rows.Scan(&ss.ID, &ss.ProjectRoot, &ss.ParentID, &ss.ParentToolUseID, &ss.Title, &updated, &ss.Messages); err != nil {
 			return nil, err
 		}
-		ss.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 		ss.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 		out = append(out, ss)
 	}
@@ -517,14 +499,13 @@ func (s *Store) Audit(ctx context.Context, projectRoot string, limit int) ([]Aud
 // Grant is a permission the user chose to remember for a workspace. Op is the permissions.Op name,
 // e.g. "write".
 type Grant struct {
-	Tool, Op  string
-	CreatedAt time.Time
+	Tool, Op string
 }
 
 // Grants returns a workspace's saved grants.
 func (s *Store) Grants(ctx context.Context, projectRoot string) ([]Grant, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT tool, op, created_at FROM grants WHERE project_root = ? ORDER BY tool, op`, projectRoot)
+		SELECT tool, op FROM grants WHERE project_root = ? ORDER BY tool, op`, projectRoot)
 	if err != nil {
 		return nil, fmt.Errorf("reading grants: %w", err)
 	}
@@ -532,11 +513,9 @@ func (s *Store) Grants(ctx context.Context, projectRoot string) ([]Grant, error)
 	var out []Grant
 	for rows.Next() {
 		var g Grant
-		var created string
-		if err := rows.Scan(&g.Tool, &g.Op, &created); err != nil {
+		if err := rows.Scan(&g.Tool, &g.Op); err != nil {
 			return nil, err
 		}
-		g.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 		out = append(out, g)
 	}
 	return out, rows.Err()

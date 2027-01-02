@@ -65,11 +65,6 @@ func (r *renderer) event(e agent.Event) {
 	}
 }
 
-// warning shows a warning, from the agent or from elsewhere (e.g. the bash tool).
-func (r *renderer) warning(msg string) {
-	r.line("[warning: " + termsafe.Text(msg) + "]")
-}
-
 // write writes already-escaped text, keeping track of whether it ended its line.
 func (r *renderer) write(s string) {
 	if s == "" {

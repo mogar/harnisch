@@ -341,18 +341,6 @@ func isHTTPURL(s string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
-// Model returns the model setting of the chosen provider.
-func (c *Config) Model() string {
-	switch c.Provider {
-	case "anthropic":
-		return c.Anthropic.Model
-	case "openai":
-		return c.OpenAI.Model
-	default:
-		return c.Ollama.Model
-	}
-}
-
 // SetModel sets the model of the chosen provider.
 func (c *Config) SetModel(m string) {
 	switch c.Provider {

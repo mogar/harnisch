@@ -87,13 +87,7 @@ func (c *Client) Model() string { return c.model }
 
 func (c *Client) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
-		Thinking:          true,
-		ToolUse:           true,
-		ParallelToolCalls: true,
-		PromptCaching:     true,
-		EditFormat:        "find_replace",
-		Images:            true,
-		MaxInputTokens:    c.maxInput,
+		MaxInputTokens: c.maxInput,
 	}
 }
 

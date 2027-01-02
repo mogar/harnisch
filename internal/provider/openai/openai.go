@@ -73,11 +73,7 @@ func (c *Client) Model() string { return c.model }
 
 func (c *Client) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
-		Thinking:          true,
-		ToolUse:           true,
-		ParallelToolCalls: true,
-		EditFormat:        "whole_file", // as for Ollama: small models can struggle with exact-match replacement
-		MaxInputTokens:    c.maxInput(),
+		MaxInputTokens: c.maxInput(),
 		// Whether the model's chat template uses earlier thinking varies; dropping it saves room either way.
 		CurrentThinkingOnly: true,
 	}

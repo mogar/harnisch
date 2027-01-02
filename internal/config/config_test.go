@@ -144,7 +144,7 @@ func TestValidate(t *testing.T) {
 func TestModelFollowsProvider(t *testing.T) {
 	cfg := Default()
 	cfg.SetModel("small")
-	if cfg.Ollama.Model != "small" || cfg.Model() != "small" {
+	if cfg.Ollama.Model != "small" {
 		t.Errorf("ollama: %+v", cfg)
 	}
 	cfg.Provider = "anthropic"
@@ -155,7 +155,7 @@ func TestModelFollowsProvider(t *testing.T) {
 	cfg.Provider = "openai"
 	cfg.SetModel("local")
 	cfg.SetHost("http://box:1")
-	if cfg.Model() != "local" || cfg.OpenAI.Host != "http://box:1" || cfg.Ollama != (Ollama{
+	if cfg.OpenAI.Model != "local" || cfg.OpenAI.Host != "http://box:1" || cfg.Ollama != (Ollama{
 		Host: Default().Ollama.Host, Model: "small", NumCtx: Default().Ollama.NumCtx, NumPredict: Default().Ollama.NumPredict,
 	}) {
 		t.Errorf("openai: %+v", cfg)
