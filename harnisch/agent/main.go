@@ -131,7 +131,7 @@ func run() error {
 	var (
 		configPath   = flag.String("config", "", `settings file (default $XDG_CONFIG_HOME/harnisch/config.toml); "off" uses only the defaults and flags`)
 		showConfig   = flag.Bool("show-config", false, "print the settings in effect, as a config file, and exit")
-		rootDir      = flag.String("root", ".", "workspace root; tools cannot escape it")
+		rootDir      = flag.String("root", ".", "workspace root; anything outside it needs your approval. It can't hold your home directory")
 		continueLast = flag.Bool("continue", false, "resume the most recent session for this workspace")
 		resumeID     = flag.String("resume", "", "resume the session with this ID")
 		listSessions = flag.Bool("sessions", false, "list this workspace's sessions and exit")
@@ -194,6 +194,9 @@ func run() error {
 		Events:    render.event,
 		Resume:    *resumeID,
 		Continue:  *continueLast,
+	}
+	if *configPath != "off" {
+		opts.SettingsFile = *configPath
 	}
 	// Approval prompts need an interactive terminal. Without one the session has no prompter, so only
 	// reads inside the workspace are allowed.

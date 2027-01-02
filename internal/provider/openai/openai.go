@@ -62,22 +62,13 @@ type Client struct {
 // New returns a client for the server at host, e.g. "http://localhost:8080"; a trailing /v1 is allowed,
 // since that is how these servers' addresses are often given.
 func New(host, model string, opts Options) *Client {
-	// Start from the default transport to keep its proxy settings and dial and TLS timeouts.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = headerTimeout
 	return &Client{
 		base:      strings.TrimSuffix(strings.TrimRight(host, "/"), "/v1") + "/v1",
 		model:     model,
 		opts:      opts,
 		maxTokens: opts.MaxTokens,
 		window:    opts.ContextWindow,
-		http: &http.Client{
-			Transport: transport,
-			// The user chose where the conversation goes; the server doesn't get to send it elsewhere.
-			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-				return fmt.Errorf("the server redirected to %s, which is not followed; if you trust that address, set it as the host", req.URL.Redacted())
-			},
-		},
+		http:      provider.HTTPClient(headerTimeout),
 	}
 }
 

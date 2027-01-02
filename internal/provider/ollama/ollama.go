@@ -30,14 +30,11 @@ type Client struct {
 }
 
 func New(host, model string) *Client {
-	// Start from the default transport to keep its proxy settings and dial and TLS timeouts.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 100 * time.Second
 	return &Client{
 		Host:  strings.TrimRight(host, "/"),
 		name:  "ollama",
 		model: model,
-		HTTP:  &http.Client{Transport: transport},
+		HTTP:  provider.HTTPClient(100 * time.Second),
 	}
 }
 

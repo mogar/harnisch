@@ -115,3 +115,16 @@ func TestToWireJoinsTextBlocks(t *testing.T) {
 		t.Errorf("got %+v", msgs)
 	}
 }
+
+// The conversation goes only where the user said.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	reached := false
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	defer other.Close()
+	srv := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer srv.Close()
+	_, err := New(srv.URL, "m").Stream(context.Background(), provider.Request{})
+	if err == nil || !strings.Contains(err.Error(), "redirected") || reached {
+		t.Errorf("err = %v, reached = %v", err, reached)
+	}
+}

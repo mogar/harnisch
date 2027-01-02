@@ -151,6 +151,10 @@ func launchFor(name string, c config.MCPServer, workspace string) (sandbox.Serve
 		if why := permissions.ProtectedReason(c.WriteDir); why != "" {
 			return fail("write_dir %s is protected: %s", c.WriteDir, why)
 		}
+		// Protected paths are found by their names below write_dir, where this one would be just "workflows".
+		if why := permissions.ProtectedReason(filepath.Join(c.WriteDir, "workflows")); why != "" {
+			return fail("write_dir %s holds a protected directory, workflows: %s", c.WriteDir, why)
+		}
 		if permissions.IsSecret(c.WriteDir) || permissions.IsSecret(filepath.Join(c.WriteDir, "x")) {
 			return fail("write_dir %s may hold secrets", c.WriteDir)
 		}
@@ -530,6 +534,9 @@ func ReviewMCP(ctx context.Context, cfg config.Config, workspace string, st *sto
 	root, err := tool.NewRoot(workspace)
 	if err != nil {
 		return 0, fmt.Errorf("workspace root: %w", err)
+	}
+	if err := checkWorkspace(root, cfg, ""); err != nil {
+		return 0, err
 	}
 	if len(cfg.MCP.Servers) == 0 {
 		return 0, errors.New("no MCP servers are set up; add [mcp.servers.<name>] to the settings file")

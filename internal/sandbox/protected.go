@@ -39,7 +39,9 @@ func (c Config) Scan() Protected {
 			}
 			return nil
 		}
-		if permissions.ProtectedReason(d.Name()) != "" {
+		// The name alone isn't enough: .github/workflows is protected, and other directories called workflows
+		// aren't.
+		if rel, err := filepath.Rel(c.Workspace, path); err != nil || permissions.ProtectedReason(rel) != "" {
 			c.protect(&p, path)
 			if d.IsDir() {
 				return fs.SkipDir // all of it is covered

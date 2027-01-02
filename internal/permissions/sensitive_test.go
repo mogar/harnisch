@@ -12,13 +12,16 @@ func TestProtectedReason(t *testing.T) {
 		".git/hooks/pre-commit", ".git/config", ".git", "sub/.git/hooks/post-checkout", ".GIT/config",
 		".vscode/tasks.json", ".idea/workspace.xml", ".devcontainer/devcontainer.json",
 		".envrc", "sub/.envrc", ".gitmodules",
+		"AGENTS.md", "sub/agents.md", ".github/workflows", ".github/workflows/ci.yml", "sub/.GitHub/Workflows/x.yml",
+		".husky/pre-commit", "app.code-workspace", ".claude/settings.json",
 	}
 	for _, p := range protected {
 		if ProtectedReason(p) == "" {
 			t.Errorf("%s should be protected", p)
 		}
 	}
-	for _, p := range []string{"main.go", ".gitignore", "docs/git/config", "envrc", ".github/README.md", "my.git/x"} {
+	for _, p := range []string{"main.go", ".gitignore", "docs/git/config", "envrc", ".github/README.md", "my.git/x",
+		"workflows/ci.yml", "docs/workflows", "AGENTS.md/x", "agents.go", "code-workspace"} {
 		if why := ProtectedReason(p); why != "" {
 			t.Errorf("%s should not be protected (%s)", p, why)
 		}
@@ -29,12 +32,14 @@ func TestIsSecret(t *testing.T) {
 	for _, p := range []string{
 		".env", ".env.local", ".env.production", "api/.env", "server.key", "certs/tls.pem", "id_ed25519",
 		".ssh/config", "deploy/.aws/credentials", ".npmrc", "store.p12", "ID_RSA",
+		".envrc", "prod.env", "credentials.json", "deploy/terraform.tfvars", "x.auto.tfvars.json", "secrets.yaml", "k8s/secrets.yml",
 	} {
 		if !IsSecret(p) {
 			t.Errorf("%s should be secret", p)
 		}
 	}
-	for _, p := range []string{".env.example", ".env.sample", "env.go", "keys.go", "id_ed25519.pub", "pem/readme.md", ".environment"} {
+	for _, p := range []string{".env.example", ".env.sample", "env.go", "keys.go", "id_ed25519.pub", "pem/readme.md", ".environment",
+		"example.env", "sample.env", "terraform.tfvars.example", "credentials.go", "secrets.go", "package.json"} {
 		if IsSecret(p) {
 			t.Errorf("%s should not be secret", p)
 		}
@@ -165,5 +170,26 @@ func TestWritesToGitDirsByLayoutAsk(t *testing.T) {
 	}
 	if got := Note(dirWorkspace(dir), write(filepath.Join(dir, "repo.git/config"))); got != "protected: "+gitDirReason {
 		t.Errorf("Note = %q", got)
+	}
+}
+
+// The instructions are loaded through a symlink, so a write to what it points to counts as one to them.
+func TestWriteToLinkedInstructionsAsks(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("notes.md", filepath.Join(dir, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(dirWorkspace(dir), nil) // nobody to ask, so asking means denying
+	e.AutoApproveWrites()
+	for path, allowed := range map[string]bool{"notes.md": false, "other.md": true} {
+		if v, _ := e.Authorize(context.Background(), "edit", []Access{write(filepath.Join(dir, path))}); v.Allowed != allowed {
+			t.Errorf("write to %s: allowed = %v, want %v", path, v.Allowed, allowed)
+		}
 	}
 }

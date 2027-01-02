@@ -12,8 +12,9 @@ import (
 //
 // Protected paths are ones where a write can run code outside the sandbox, the next time the user (or
 // their editor) does something ordinary: git runs hooks and config-defined commands (core.hooksPath,
-// core.fsmonitor, filter drivers), editors run workspace tasks, direnv runs .envrc. A standing grant
-// for writes would let the model plant code there without the user seeing each change.
+// core.fsmonitor, filter drivers), editors run workspace tasks, direnv runs .envrc. Others direct a later
+// agent, this one included: AGENTS.md goes in the system prompt. A standing grant for writes would let the
+// model plant code or instructions there without the user seeing each change.
 //
 // Secret paths are files that commonly hold credentials. Reading one sends its contents to the model
 // provider, and a write can replace credentials that exist nowhere else, so each of either is asked about.
@@ -24,13 +25,19 @@ var protectedDirs = map[string]string{
 	".vscode":       "the editor can run tasks defined here",
 	".idea":         "the editor can run tasks defined here",
 	".devcontainer": "dev container setup runs commands defined here",
+	".husky":        "git hooks run from here",
+	".claude":       "Claude Code takes instructions and runs hooks from here",
 }
 
 // protectedFiles are file names that are protected wherever they appear in the workspace.
 var protectedFiles = map[string]string{
 	".envrc":      "direnv runs it",
 	".gitmodules": "git fetches and checks out what it names",
+	"agents.md":   "agents, this one included, take it as standing instructions",
 }
+
+// protectedExts are extensions of files that are protected wherever they appear in the workspace.
+var protectedExts = map[string]string{".code-workspace": "the editor can run tasks defined here"}
 
 // ProtectedReason reports why a write to rel, a path relative to the workspace root, must be approved
 // every time, or "" if it need not be.
@@ -41,8 +48,14 @@ func ProtectedReason(rel string) string {
 		if why, ok := protectedDirs[lower]; ok {
 			return why
 		}
+		if lower == "workflows" && i > 0 && strings.EqualFold(parts[i-1], ".github") {
+			return "GitHub runs the workflows defined here"
+		}
 		if i == len(parts)-1 {
 			if why, ok := protectedFiles[lower]; ok {
+				return why
+			}
+			if why, ok := protectedExts[filepath.Ext(lower)]; ok {
 				return why
 			}
 		}
@@ -81,6 +94,10 @@ func writeProtected(ws Workspace, rel string) string {
 	if why := ProtectedReason(rel); why != "" {
 		return why
 	}
+	// The workspace's instructions are loaded through a symlink too, and the write is to what it points to.
+	if real, err := filepath.EvalSymlinks(filepath.Join(ws.Dir(), "AGENTS.md")); err == nil && real == filepath.Join(ws.Dir(), rel) {
+		return protectedFiles["agents.md"]
+	}
 	dir := ws.Dir()
 	for _, name := range strings.Split(filepath.ToSlash(rel), "/") {
 		is := func(other string) bool { return strings.EqualFold(name, other) }
@@ -102,13 +119,15 @@ var secretDirs = map[string]bool{".ssh": true, ".gnupg": true, ".aws": true, ".k
 // secretFiles are file names treated as secret.
 var secretFiles = map[string]bool{
 	".env": true, ".netrc": true, ".npmrc": true, ".pypirc": true, ".pgpass": true, ".git-credentials": true,
+	".envrc": true, "credentials.json": true, "secrets.yaml": true, "secrets.yml": true,
 	"id_rsa": true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
 }
 
-// secretExts are file extensions treated as secret: private keys and keystores.
-var secretExts = map[string]bool{".pem": true, ".key": true, ".p12": true, ".pfx": true, ".jks": true, ".keystore": true}
+// secretExts are file extensions treated as secret: private keys, keystores, and files of settings that
+// usually include passwords.
+var secretExts = map[string]bool{".env": true, ".tfvars": true, ".pem": true, ".key": true, ".p12": true, ".pfx": true, ".jks": true, ".keystore": true}
 
-// exampleSuffixes mark a .env variant that holds placeholders, not secrets.
+// exampleSuffixes mark a .env variant that holds placeholders, not secrets: .env.example, or example.env.
 var exampleSuffixes = []string{".example", ".sample", ".template", ".dist"}
 
 // IsSecret reports whether rel, a path relative to the workspace root, is likely to hold credentials.
@@ -120,6 +139,12 @@ func IsSecret(rel string) bool {
 		}
 	}
 	name := strings.ToLower(parts[len(parts)-1])
+	if slices.ContainsFunc(exampleSuffixes, func(s string) bool { return name == s[1:]+".env" }) {
+		return false
+	}
+	if strings.HasSuffix(name, ".tfvars.json") {
+		return true
+	}
 	if secretFiles[name] || secretExts[filepath.Ext(name)] {
 		return true
 	}

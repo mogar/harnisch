@@ -56,6 +56,8 @@ var ErrBusy = errors.New("the session is busy with another request")
 type Options struct {
 	Config    config.Config // validated settings
 	Workspace string        // the workspace root; tools resolve paths against it
+	// SettingsFile is the file Config came from, if it isn't the default one. It can't be in the workspace.
+	SettingsFile string
 	// Store saves the session and keeps the audit log and saved grants. nil saves nothing. It is shared,
 	// so the caller opens and closes it (see OpenStore).
 	Store *store.Store
@@ -136,6 +138,9 @@ func New(ctx context.Context, opts Options) (_ *Session, err error) {
 	root, err := tool.NewRoot(opts.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("workspace root: %w", err)
+	}
+	if err := checkWorkspace(root, cfg, opts.SettingsFile); err != nil {
+		return nil, err
 	}
 	s := &Session{
 		cfg:      cfg,
@@ -246,10 +251,7 @@ func (s *Session) newProvider(ctx context.Context) provider.Provider {
 				s.warn(fmt.Sprintf("openai.api_key_env names %s, which isn't set, so no API key is sent", set.APIKeyEnv))
 			}
 		}
-		if exposed(set.Host) {
-			s.warn(fmt.Sprintf("the connection to %s isn't encrypted: others on the network may be able to read the conversation, "+
-				"file contents included. An SSH tunnel or https prevents that", set.Host))
-		}
+		s.warnIfExposed(set.Host)
 		c := openai.New(set.Host, set.Model, opts)
 		lookupCtx, cancel := context.WithTimeout(ctx, limitsTimeout)
 		defer cancel()
@@ -265,10 +267,19 @@ func (s *Session) newProvider(ctx context.Context) provider.Provider {
 		}
 		return c
 	default: // "ollama"; Validate allows nothing else
+		s.warnIfExposed(s.cfg.Ollama.Host)
 		c := ollama.New(s.cfg.Ollama.Host, s.cfg.Ollama.Model)
 		c.NumCtx = s.cfg.Ollama.NumCtx
 		c.NumPredict = s.cfg.Ollama.NumPredict
 		return c
+	}
+}
+
+// warnIfExposed tells the user if the conversation would cross a network unencrypted on its way to host.
+func (s *Session) warnIfExposed(host string) {
+	if exposed(host) {
+		s.warn(fmt.Sprintf("the connection to %s isn't encrypted: others on the network may be able to read the conversation, "+
+			"file contents included. An SSH tunnel or https prevents that", host))
 	}
 }
 

@@ -24,6 +24,11 @@ go build -o bin/agent ./harnisch/agent
 
 `go run ./harnisch/agent` compiles and runs in one step for quick iteration.
 
+The workspace (`-root`, or the current directory) can't be or hold your home directory, or the harness's settings,
+sessions or sandbox homes, since the model could then change them: start in a project's directory. That includes a
+settings file or database named with `-config` or `-db`, and a repository of dotfiles that
+`~/.config/harnisch/config.toml` links to.
+
 Commands and MCP servers need bubblewrap, which takes one more step on recent versions of Ubuntu: see
 [Setting up the sandbox](#setting-up-the-sandbox).
 
@@ -171,13 +176,16 @@ or pasted before the prompt appeared is dropped, so that it can't answer it.
 
 Some paths inside the workspace are also asked about every time, whatever grants are in effect:
 
-* **Protected paths** (writes): `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.envrc` and
+* **Protected paths** (writes): `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.claude/`,
+  `.github/workflows/`, `AGENTS.md`, `*.code-workspace`, `.envrc` and
   `.gitmodules`, at any depth. Writing to these can run code outside the sandbox later: git hooks and
-  config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv. The same goes for a git directory by
+  config (`core.hooksPath`, `core.fsmonitor`), editor tasks, direnv, CI. Or it can direct a later agent:
+  `AGENTS.md` goes in the system prompt, and if it is a symlink, the file it points to is protected too. The same goes for a git directory by
   any other name, such as a bare repository: its `HEAD`, `config`, `config.worktree`, `commondir` and `hooks/` are
   protected, and so is a write that would turn an ordinary directory into one.
-* **Likely secrets** (reads and writes): `.env` and `.env.*` (except `.example`/`.sample`/`.template`/`.dist`),
-  private keys (`*.pem`, `*.key`, `id_rsa`, ...), `.netrc`, `.npmrc`, and anything under `.ssh/`,
+* **Likely secrets** (reads and writes): `.env`, `.env.*` and `*.env` (except names such as `.env.example` and
+  `example.env`, with `example`, `sample`, `template` or `dist`), `.envrc`, `credentials.json`, `secrets.yaml`,
+  `*.tfvars`, private keys (`*.pem`, `*.key`, `id_rsa`, ...), `.netrc`, `.npmrc`, and anything under `.ssh/`,
   `.aws/` and the like. Reading one sends it to the model provider, and
   a write can replace credentials you have no other copy of. `grep` skips these files unless
   it's pointed at one directly, and symlinks to them.
@@ -393,6 +401,10 @@ The harness asks for a 32k-token context window (`-num-ctx 32768`). Ollama's own
 smaller, and when a conversation doesn't fit it silently drops the oldest messages. A larger window
 needs more memory; if the model no longer fits on your GPU, lower `-num-ctx`. `-num-ctx 0` leaves it
 to the server.
+
+If the server is another machine, connect through an SSH tunnel (see
+[Serving Local Models](#serving-local-models)). The harness warns at startup if the connection would cross
+the network unencrypted, and it never follows a redirect to another address.
 
 `-num-predict` (default 8192) caps each response, thinking included, and is reserved out of the
 window: with the defaults a request may hold about 24.6k tokens. A response that hits the cap stops

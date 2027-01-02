@@ -69,10 +69,13 @@ func TestScanFindsProtectedPathsAtAnyDepth(t *testing.T) {
 	c := workspace(t, map[string]string{
 		".git/HEAD": "", ".git/modules/m/.git/HEAD": "", "a/b/c/.git/HEAD": "",
 		".envrc": "", "a/.vscode/tasks.json": "", ".idea/": "", ".devcontainer/": "", ".gitmodules": "",
+		".github/workflows/ci.yml": "", ".github/CODEOWNERS": "", "docs/workflows/x": "", "AGENTS.md": "", "b/.husky/": "",
+		"x.code-workspace": "", ".claude/": "",
 		"main.go": "", ".gitignore": "", "node_modules/pkg/.vscode/": "",
 	})
 	check(t, "Mounts", rel(c, c.Scan().Mounts()),
-		".git", "a/b/c/.git", ".envrc", "a/.vscode", ".idea", ".devcontainer", ".gitmodules")
+		".git", "a/b/c/.git", ".envrc", "a/.vscode", ".idea", ".devcontainer", ".gitmodules",
+		".github/workflows", "AGENTS.md", "b/.husky", "x.code-workspace", ".claude")
 }
 
 func TestScanFollowsPointers(t *testing.T) {

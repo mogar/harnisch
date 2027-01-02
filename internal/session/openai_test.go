@@ -101,3 +101,14 @@ func TestExposed(t *testing.T) {
 		}
 	}
 }
+
+func TestUnencryptedOllamaWarns(t *testing.T) {
+	cfg, ws := setup(t, fakeOllama(t, ""))
+	for host, want := range map[string]bool{cfg.Ollama.Host: false, "http://192.0.2.1:11434": true, "https://192.0.2.1": false} {
+		cfg.Ollama.Host = host
+		got := strings.Contains(strings.Join(start(t, Options{Config: cfg, Workspace: ws}).Info().Warnings, "\n"), "isn't encrypted")
+		if got != want {
+			t.Errorf("%s: warned = %v, want %v", host, got, want)
+		}
+	}
+}
